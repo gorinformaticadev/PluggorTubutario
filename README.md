@@ -8,7 +8,7 @@ Assistente de inteligência artificial local para orientações tributárias (Re
 
 ## Estado atual
 
-**Fases 1 a 3 concluídas e aprovadas:** instalador criado, testado em WSL2 Ubuntu 24.04 e corrigido. Veja `RELATORIO_EXECUCAO.md`. Próxima etapa: autenticação e segurança.
+**Fases 1 a 8 concluídas:** instalador, autenticação/segurança, Privacy Guard, RAG + chat, atualização tributária, backup pelo painel e testes finais. Veja `RELATORIO_EXECUCAO.md`. Próxima etapa: validação em VPS real (Fase 11).
 
 O que existe hoje no repositório:
 

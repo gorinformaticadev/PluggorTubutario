@@ -122,4 +122,4 @@ A escolha final deve ser confirmada com avaliação de qualidade das respostas c
 
 ## Próxima etapa
 
-**Autenticação e segurança** (seção 6 do plano; Fase 4 da ordem obrigatória): perfis `SUPER_ADMIN` e `USER`, login por telefone + senha, hash seguro, bloqueio de conta, proteção contra força bruta, sessão com expiração, cookies seguros, troca obrigatória de senha no primeiro acesso, redefinição de credenciais pelo administrador e ausência de cadastro público. Depois: Privacy Guard, painel administrativo, Ollama+RAG, chat, atualização tributária, backup pelo painel, testes finais e VPS real.
+**Validação em VPS real (Fase 11):** instalação em VPS limpa, ARM64 real e VPS com pouca RAM (2 GB). Pendências de validação: HTTPS/Certbot com domínio público, `--uninstall --purge`, rollback automático por injeção de falha, testes de segurança completos.
