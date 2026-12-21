@@ -13,6 +13,7 @@ export default function AppHeader({ user }: { user: AuthUser }) {
         <Link href="/">Início</Link>
         <Link href="/chat">Chat</Link>
         <Link href="/documentos">Conhecimento</Link>
+        <Link href="/atualizacoes">Atualizações</Link>
         {isAdmin ? <Link href="/usuarios">Usuários</Link> : null}
         <Link href="/trocar-senha">Alterar senha</Link>
         <span className="user-chip">

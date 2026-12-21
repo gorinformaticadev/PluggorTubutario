@@ -42,6 +42,7 @@ model Document {
   source      String?  // origem (arquivo, url, manual)
   content     String   // texto original
   mimeType    String?  @default("text/plain")
+  type        String   @default("knowledge") // knowledge | update
   status      String   @default("ready") // ready | processing | error
   chunkCount  Int      @default(0)
   createdAt   DateTime @default(now())

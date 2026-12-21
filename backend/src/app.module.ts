@@ -11,9 +11,10 @@ import { RagService } from './rag/rag.service';
 import { DocumentsController } from './documents/documents.controller';
 import { ChatController } from './chat/chat.controller';
 import { AdminController } from './admin/admin.controller';
+import { UpdatesController } from './updates/updates.controller';
 
 @Module({
-  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController],
+  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController],
   providers: [PrismaService, AuthService, UsersService, AuthGuard, RolesGuard, PrivacyService, RagService],
 })
 export class AppModule {}

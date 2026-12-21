@@ -27,6 +27,11 @@ class CreateDocumentDto {
   @IsString()
   @MaxLength(500)
   source?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  type?: string;
 }
 
 @Controller('documents')
@@ -72,7 +77,7 @@ export class DocumentsController {
   async create(@Body() dto: CreateDocumentDto) {
     // Privacy Guard: mascara dados sensíveis antes de armazenar.
     const { masked } = this.privacy.mask(dto.content);
-    const result = await this.rag.ingest(dto.title, masked, dto.source);
+    const result = await this.rag.ingest(dto.title, masked, dto.source, dto.type);
     return { ok: true, ...result };
   }
 

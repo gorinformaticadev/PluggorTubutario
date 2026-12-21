@@ -97,12 +97,13 @@ export class RagService {
   }
 
   /** Ingere um documento: cria registro, chunks e embeddings. */
-  async ingest(title: string, content: string, source?: string): Promise<{ id: string; chunkCount: number }> {
+  async ingest(title: string, content: string, source?: string, type?: string): Promise<{ id: string; chunkCount: number }> {
     const doc = await this.prisma.document.create({
       data: {
         title,
         source: source ?? null,
         content,
+        type: type ?? 'knowledge',
         status: 'processing',
       },
     });
