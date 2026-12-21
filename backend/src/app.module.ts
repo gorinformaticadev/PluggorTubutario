@@ -6,9 +6,14 @@ import { AuthService } from './auth/auth.service';
 import { AuthGuard, RolesGuard } from './auth/auth.guard';
 import { UsersController } from './users/users.controller';
 import { UsersService } from './users/users.service';
+import { PrivacyService } from './privacy/privacy.service';
+import { RagService } from './rag/rag.service';
+import { DocumentsController } from './documents/documents.controller';
+import { ChatController } from './chat/chat.controller';
+import { AdminController } from './admin/admin.controller';
 
 @Module({
-  controllers: [HealthController, AuthController, UsersController],
-  providers: [PrismaService, AuthService, UsersService, AuthGuard, RolesGuard],
+  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController],
+  providers: [PrismaService, AuthService, UsersService, AuthGuard, RolesGuard, PrivacyService, RagService],
 })
 export class AppModule {}

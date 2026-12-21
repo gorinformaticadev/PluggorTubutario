@@ -36,8 +36,55 @@ model Session {
   @@index([userId])
 }
 
+model Document {
+  id          String   @id @default(cuid())
+  title       String
+  source      String?  // origem (arquivo, url, manual)
+  content     String   // texto original
+  mimeType    String?  @default("text/plain")
+  status      String   @default("ready") // ready | processing | error
+  chunkCount  Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  chunks      Chunk[]
+}
+
+model Chunk {
+  id         String   @id @default(cuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  content    String
+  embedding  String?  // JSON array de números
+  position   Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  @@index([documentId])
+}
+
+model Conversation {
+  id        String    @id @default(cuid())
+  userId    String
+  title     String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  messages  Message[]
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role           String       // user | assistant | system
+  content        String
+  sources        String?      // JSON array de chunk ids
+  createdAt      DateTime     @default(now())
+
+  @@index([conversationId])
+}
+
 model Setting {
   key       String   @id
   value     String
   updatedAt DateTime @updatedAt
 }
+

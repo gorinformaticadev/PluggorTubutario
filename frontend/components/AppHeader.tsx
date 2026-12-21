@@ -11,6 +11,8 @@ export default function AppHeader({ user }: { user: AuthUser }) {
       </div>
       <nav className="topbar-nav">
         <Link href="/">Início</Link>
+        <Link href="/chat">Chat</Link>
+        <Link href="/documentos">Conhecimento</Link>
         {isAdmin ? <Link href="/usuarios">Usuários</Link> : null}
         <Link href="/trocar-senha">Alterar senha</Link>
         <span className="user-chip">
