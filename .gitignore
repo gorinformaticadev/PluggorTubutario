@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.next/
+*.log
+.env
+.DS_Store
+Thumbs.db
+backend/node_modules/
+frontend/node_modules/
+backend/dist/
+frontend/.next/
+
+# Freebuff agent working directory
+.freebuff/
