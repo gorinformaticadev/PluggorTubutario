@@ -13,7 +13,7 @@
 #   --purge                       Com --uninstall, remove também backups, dados e modelos
 #   --clean                       Ignora restauração automática e faz instalação limpa
 #   --yes, -y                     Não pergunta nada (confirmações automáticas)
-#   --model NOME                  Modelo do Ollama a usar (padrão: qwen2.5:1.5b)
+#   --model NOME                  Modelo do Ollama a usar (padrão: qwen2.5:3b)
 #   --skip-model                  Não baixa modelo do Ollama
 #   --domain HOST                 Domínio público para o Nginx/HTTPS
 #   --email EMAIL                 E-mail para o Let's Encrypt (Certbot)
@@ -66,7 +66,7 @@ MODE=""
 RESTORE_TARGET="latest"
 DOMAIN=""
 EMAIL=""
-MODEL="${TRIBUTAI_MODEL:-qwen2.5:1.5b}"
+MODEL="${TRIBUTAI_MODEL:-qwen2.5:3b}"
 MODEL_EXPLICIT=0
 SKIP_MODEL=0
 ASSUME_YES=0
@@ -173,7 +173,7 @@ Opções:
   --purge                Com --uninstall: remove também backups, dados, app e modelos
   --clean                Ignora restauração automática; força instalação limpa
   --yes, -y              Não solicita confirmações
-  --model NOME           Modelo do Ollama (padrão: qwen2.5:1.5b)
+  --model NOME           Modelo do Ollama (padrão: qwen2.5:3b)
   --skip-model           Não baixa modelo do Ollama
   --domain HOST          Domínio público para Nginx/HTTPS
   --email EMAIL          E-mail para o Let's Encrypt
