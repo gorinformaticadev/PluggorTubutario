@@ -98,6 +98,19 @@ export class UsersService {
 
     const nextRole = dto.role ?? target.role;
     const nextActive = dto.active ?? target.active;
+    let nextPhone = target.phone;
+    if (dto.phone !== undefined) {
+      nextPhone = normalizePhone(dto.phone);
+      if (!isValidPhone(nextPhone)) {
+        throw new BadRequestException('Telefone inválido: informe de 10 a 15 dígitos.');
+      }
+      if (nextPhone !== target.phone) {
+        const existing = await this.prisma.user.findUnique({ where: { phone: nextPhone } });
+        if (existing && existing.id !== target.id) {
+          throw new ConflictException('Telefone já cadastrado.');
+        }
+      }
+    }
 
     if (id === actorId && !nextActive) {
       throw new BadRequestException('Não é possível desativar o próprio usuário.');
@@ -119,7 +132,7 @@ export class UsersService {
 
     const user = await this.prisma.user.update({
       where: { id },
-      data: { role: nextRole, active: nextActive },
+      data: { role: nextRole, active: nextActive, phone: nextPhone },
     });
     if (!nextActive) {
       await this.auth.revokeUserSessions(id);

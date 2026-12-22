@@ -12,7 +12,14 @@ export class UpdatesController {
     const items = await this.prisma.document.findMany({
       where: { type: 'update' },
       orderBy: { createdAt: 'desc' },
-      select: { id: true, title: true, source: true, createdAt: true, chunkCount: true },
+      select: {
+        id: true,
+        title: true,
+        source: true,
+        createdAt: true,
+        updatedAt: true,
+        chunkCount: true,
+      },
     });
     return { updates: items };
   }

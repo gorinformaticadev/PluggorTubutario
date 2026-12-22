@@ -48,6 +48,8 @@ export default function UsersManager({ currentUserId }: { currentUserId: string 
   const [password, setPassword] = useState('');
   const [creating, setCreating] = useState(false);
   const [temp, setTemp] = useState<TempCredential | null>(null);
+  const [editingPhoneId, setEditingPhoneId] = useState('');
+  const [editPhone, setEditPhone] = useState('');
 
   const handleError = useCallback(
     (err: unknown) => {
@@ -159,6 +161,41 @@ export default function UsersManager({ currentUserId }: { currentUserId: string 
     });
   }
 
+  function startEditPhone(user: AdminUser) {
+    setError('');
+    setEditingPhoneId(user.id);
+    setEditPhone(user.phone);
+  }
+
+  function cancelEditPhone() {
+    setEditingPhoneId('');
+    setEditPhone('');
+  }
+
+  async function savePhone(user: AdminUser) {
+    const value = editPhone.trim();
+    if (!value) {
+      setError('Informe o telefone.');
+      return;
+    }
+    setError('');
+    setBusyId(user.id);
+    try {
+      await apiFetch(`/api/admin/users/${user.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ phone: value }),
+      });
+      setEditingPhoneId('');
+      setEditPhone('');
+      await load();
+      router.refresh();
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setBusyId('');
+    }
+  }
+
   return (
     <div className="stack">
       {temp ? (
@@ -178,7 +215,7 @@ export default function UsersManager({ currentUserId }: { currentUserId: string 
         <h2>Novo usuário</h2>
         <p className="hint">
           Não há cadastro público. Crie a conta aqui; o usuário deve trocar a senha no primeiro
-          acesso.
+          acesso. O telefone de usuários existentes pode ser alterado na lista abaixo.
         </p>
         <form className="form form-inline" onSubmit={onCreate} noValidate>
           <label className="field">
@@ -240,8 +277,40 @@ export default function UsersManager({ currentUserId }: { currentUserId: string 
                   return (
                     <tr key={user.id}>
                       <td>
-                        {user.phone}
-                        {self ? <span className="tag">você</span> : null}
+                        {editingPhoneId === user.id ? (
+                          <div className="inline-edit">
+                            <input
+                              className="input-inline"
+                              type="tel"
+                              inputMode="numeric"
+                              value={editPhone}
+                              onChange={(e) => setEditPhone(e.target.value)}
+                              aria-label={`Novo telefone de ${user.phone}`}
+                              autoFocus
+                            />
+                            <button
+                              className="btn btn-small btn-primary"
+                              type="button"
+                              disabled={busyId === user.id}
+                              onClick={() => void savePhone(user)}
+                            >
+                              Salvar
+                            </button>
+                            <button
+                              className="btn btn-small btn-ghost"
+                              type="button"
+                              disabled={busyId === user.id}
+                              onClick={cancelEditPhone}
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            {user.phone}
+                            {self ? <span className="tag">você</span> : null}
+                          </>
+                        )}
                       </td>
                       <td>{user.role === 'SUPER_ADMIN' ? 'Administrador' : 'Usuário'}</td>
                       <td>
@@ -259,6 +328,16 @@ export default function UsersManager({ currentUserId }: { currentUserId: string 
                       </td>
                       <td>{formatDate(user.createdAt)}</td>
                       <td className="actions">
+                        {editingPhoneId !== user.id ? (
+                          <button
+                            className="btn btn-small"
+                            type="button"
+                            disabled={busyId === user.id}
+                            onClick={() => startEditPhone(user)}
+                          >
+                            Editar telefone
+                          </button>
+                        ) : null}
                         {locked ? (
                           <button
                             className="btn btn-small"

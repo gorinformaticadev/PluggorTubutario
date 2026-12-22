@@ -25,6 +25,11 @@ export class CreateUserDto {
 
 export class UpdateUserDto {
   @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  phone?: string;
+
+  @IsOptional()
   @IsBoolean()
   active?: boolean;
 

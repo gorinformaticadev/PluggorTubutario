@@ -1,5 +1,4 @@
 import { redirect } from 'next/navigation';
-import AppHeader from '@/components/AppHeader';
 import UsersManager from '@/components/UsersManager';
 import { getMe } from '@/lib/api';
 
@@ -18,15 +17,16 @@ export default async function UsersPage() {
   }
 
   return (
-    <div className="shell">
-      <AppHeader user={me} />
-      <main className="content content-wide">
+    <main className="content content-wide">
+      <div className="page-head">
+        <span className="eyebrow">Administração</span>
         <h1 className="title">Usuários</h1>
         <p className="subtitle">
-          Crie usuários, desbloqueie contas, redefina senhas e ative ou desative acessos.
+          Crie usuários, altere telefones, desbloqueie contas, redefina senhas e ative ou desative
+          acessos.
         </p>
-        <UsersManager currentUserId={me.id} />
-      </main>
-    </div>
+      </div>
+      <UsersManager currentUserId={me.id} />
+    </main>
   );
 }

@@ -1,8 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
-const OLLAMA_URL = process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
-const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? 'qwen2.5:0.5b';
 const CHUNK_SIZE = 800;
 const CHUNK_OVERLAP = 120;
 const TOP_K = 5;
@@ -29,13 +27,21 @@ export class RagService {
 
   constructor(private readonly prisma: PrismaService) {}
 
+  private ollamaUrl(): string {
+    return process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
+  }
+
+  private ollamaModel(): string {
+    return process.env.OLLAMA_MODEL ?? 'qwen2.5:1.5b';
+  }
+
   /** Gera embedding de um texto via Ollama. */
   async embed(text: string): Promise<number[] | null> {
     try {
-      const res = await fetch(`${OLLAMA_URL}/api/embeddings`, {
+      const res = await fetch(`${this.ollamaUrl()}/api/embeddings`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: OLLAMA_MODEL, prompt: text.slice(0, 4000) }),
+        body: JSON.stringify({ model: this.ollamaModel(), prompt: text.slice(0, 4000) }),
       });
       if (!res.ok) {
         this.logger.warn(`Embedding falhou: ${res.status}`);
@@ -55,11 +61,11 @@ export class RagService {
       ? `Contexto:\n${context}\n\nPergunta: ${prompt}\n\nResponda em português, de forma clara e objetiva, baseando-se no contexto quando disponível.`
       : `Pergunta: ${prompt}\n\nResponda em português, de forma clara e objetiva.`;
     try {
-      const res = await fetch(`${OLLAMA_URL}/api/generate`, {
+      const res = await fetch(`${this.ollamaUrl()}/api/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model: OLLAMA_MODEL,
+          model: this.ollamaModel(),
           prompt: fullPrompt,
           stream: false,
         }),
@@ -129,6 +135,49 @@ export class RagService {
     });
 
     return { id: doc.id, chunkCount: count };
+  }
+
+  /** Atualiza um documento existente e regera os chunks e embeddings. */
+  async update(
+    id: string,
+    data: { title?: string; content?: string; source?: string | null; type?: string },
+  ): Promise<{ id: string; chunkCount: number } | null> {
+    const existing = await this.prisma.document.findUnique({ where: { id } });
+    if (!existing) {
+      return null;
+    }
+    const title = data.title ?? existing.title;
+    const content = data.content ?? existing.content;
+    const source = data.source === undefined ? existing.source : data.source;
+    const type = data.type ?? existing.type;
+
+    await this.prisma.document.update({
+      where: { id },
+      data: { title, source, content, type, status: 'processing', chunkCount: 0 },
+    });
+    await this.prisma.chunk.deleteMany({ where: { documentId: id } });
+
+    const chunks = this.chunk(content);
+    let count = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      const emb = await this.embed(chunks[i]);
+      await this.prisma.chunk.create({
+        data: {
+          documentId: id,
+          content: chunks[i],
+          embedding: emb ? JSON.stringify(emb) : null,
+          position: i,
+        },
+      });
+      count++;
+    }
+
+    await this.prisma.document.update({
+      where: { id },
+      data: { status: 'ready', chunkCount: count },
+    });
+
+    return { id, chunkCount: count };
   }
 
   /** Busca chunks mais relevantes para uma query. */
