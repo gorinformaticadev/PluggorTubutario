@@ -46,8 +46,15 @@ else
   fail "Frontend não respondeu corretamente em 127.0.0.1:3000"
 fi
 NGINX_URL="http://127.0.0.1"
+NGINX_CURL_ARGS=()
 if grep -qE 'listen (127\.0\.0\.1:)?8080' /etc/nginx/sites-available/tributai.conf 2>/dev/null; then NGINX_URL="http://127.0.0.1:8080"; fi
-if curl -fsS --max-time 5 "$NGINX_URL/api/health" 2>/dev/null | grep -q '"status":"ok"'; then
+DOMAIN_CFG="$(sed -n 's/.*"domain":"\([^"]*\)".*/\1/p' "$CONFIG_DIR/install.json" 2>/dev/null | head -1)"
+if [ -n "$DOMAIN_CFG" ] && [ -f "/etc/letsencrypt/live/$DOMAIN_CFG/fullchain.pem" ] && \
+   curl -fsS --max-time 5 --resolve "$DOMAIN_CFG:443:127.0.0.1" "https://$DOMAIN_CFG/api/health" >/dev/null 2>&1; then
+  NGINX_URL="https://$DOMAIN_CFG"
+  NGINX_CURL_ARGS=(--resolve "$DOMAIN_CFG:443:127.0.0.1")
+fi
+if curl -fsS --max-time 5 "${NGINX_CURL_ARGS[@]}" "$NGINX_URL/api/health" 2>/dev/null | grep -q '"status":"ok"'; then
   ok "Nginx encaminha /api para o backend ($NGINX_URL)"
 else
   fail "Nginx não encaminhou /api corretamente ($NGINX_URL)"

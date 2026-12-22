@@ -51,6 +51,9 @@ OLLAMA_URL="http://$OLLAMA_HOST"
 NGINX_PORT="${TRIBUTAI_NGINX_PORT:-80}"
 if [ "$WSL_MIRRORED" = "1" ] && [ -z "${TRIBUTAI_NGINX_PORT:-}" ]; then NGINX_PORT="8080"; fi
 NGINX_URL="http://127.0.0.1:$NGINX_PORT"
+# Alvo usado nos testes do Nginx (muda para HTTPS com --resolve quando o Certbot esta ativo).
+NGINX_TEST_URL="$NGINX_URL"
+NGINX_TEST_CURL=()
 
 if [ -f "$SCRIPT_DIR/VERSION" ]; then
   VERSION="$(tr -d '[:space:]' < "$SCRIPT_DIR/VERSION")"
@@ -583,7 +586,7 @@ ensure_dirs() {
   chown root:root "$INSTALL_DIR" "$APP_DIR" "$MODELS_DIR"
   chown root:tributai "$CONFIG_DIR"
   chown -R tributai:tributai "$DATA_DIR" "$LOG_DIR"
-  chown root:tributai "$BACKUP_DIR"
+  chown tributai:tributai "$BACKUP_DIR"
   chmod 700 "$BACKUP_DIR"
 
   LOG_FILE="$LOG_DIR/install.log"
@@ -997,11 +1000,26 @@ configure_nginx() {
   log "Nginx configurado."
 }
 
+load_existing_domain() {
+  if [ -z "$DOMAIN" ]; then
+    local meta_domain=""
+    meta_domain="$(get_meta domain)"
+    if [ -z "$meta_domain" ] && [ -f /etc/nginx/sites-available/tributai.conf ]; then
+      meta_domain="$(awk '/server_name/{print $2; exit}' /etc/nginx/sites-available/tributai.conf 2>/dev/null | tr -d ';' || true)"
+    fi
+    if [ -n "$meta_domain" ] && [ "$meta_domain" != "_" ]; then
+      DOMAIN="$meta_domain"
+      log "Domínio recuperado da instalação existente: $DOMAIN"
+    fi
+  fi
+}
+
 setup_https() {
   if [ -z "$DOMAIN" ] || [ "$DOMAIN" = "_" ]; then
     return 0
   fi
-  if [ -z "$EMAIL" ]; then
+  local cert="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
+  if [ -z "$EMAIL" ] && [ ! -f "$cert" ]; then
     warn "Domínio informado sem --email: HTTPS não será configurado agora."
     return 0
   fi
@@ -1012,7 +1030,14 @@ setup_https() {
       return 0
     fi
   fi
-  if certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "$EMAIL" --redirect >> "$LOG_FILE" 2>&1; then
+  # Certificado já emitido: reaplica no Nginx regerado sem pedir novo certificado.
+  if [ -f "$cert" ] && certbot install --nginx -d "$DOMAIN" --redirect --non-interactive >> "$LOG_FILE" 2>&1; then
+    ok "HTTPS reaplicado para $DOMAIN (certificado existente)."
+    return 0
+  fi
+  local certbot_args=(--nginx -d "$DOMAIN" --non-interactive --agree-tos --redirect)
+  if [ -n "$EMAIL" ]; then certbot_args+=(-m "$EMAIL"); fi
+  if certbot "${certbot_args[@]}" >> "$LOG_FILE" 2>&1; then
     ok "HTTPS habilitado para $DOMAIN."
   else
     warn "Certbot não emitiu o certificado para $DOMAIN. O acesso HTTP continua ativo."
@@ -1140,27 +1165,39 @@ t_frontend() {
   case "$body" in *Tribut*) return 0 ;; *) echo "conteúdo inesperado"; return 1 ;; esac
 }
 
+configure_nginx_test_target() {
+  NGINX_TEST_URL="$NGINX_URL"
+  NGINX_TEST_CURL=()
+  if [ -z "$DOMAIN" ] || [ "$DOMAIN" = "_" ]; then return 0; fi
+  if [ -f "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ] && \
+     curl -fsS --max-time 5 --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/api/health" >/dev/null 2>&1; then
+    NGINX_TEST_URL="https://$DOMAIN"
+    NGINX_TEST_CURL=(--resolve "$DOMAIN:443:127.0.0.1")
+    log "HTTPS ativo para $DOMAIN: testes do Nginx usando https://$DOMAIN (via 127.0.0.1)."
+  fi
+}
+
 t_nginx_api() {
   local body
-  body="$(curl -fsS --max-time 5 "$NGINX_URL/api/health")" || return 1
+  body="$(curl -fsS --max-time 5 "${NGINX_TEST_CURL[@]}" "$NGINX_TEST_URL/api/health")" || return 1
   case "$body" in *'"status":"ok"'*) return 0 ;; *) echo "$body"; return 1 ;; esac
 }
 
 t_nginx_frontend() {
   local body
-  body="$(curl -fsS --max-time 5 "$NGINX_URL/")" || return 1
+  body="$(curl -fsS --max-time 5 "${NGINX_TEST_CURL[@]}" "$NGINX_TEST_URL/")" || return 1
   case "$body" in *Tribut*) return 0 ;; *) echo "conteúdo inesperado"; return 1 ;; esac
 }
 
 t_login_page() {
   local body
-  body="$(curl -fsS --max-time 5 "$NGINX_URL/login")" || return 1
+  body="$(curl -fsS --max-time 5 "${NGINX_TEST_CURL[@]}" "$NGINX_TEST_URL/login")" || return 1
   case "$body" in *Tribut*) return 0 ;; *) echo "página de login inesperada"; return 1 ;; esac
 }
 
 t_auth_guard() {
   local code
-  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$NGINX_URL/api/auth/me")"
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${NGINX_TEST_CURL[@]}" "$NGINX_TEST_URL/api/auth/me")"
   if [ "$code" = "401" ]; then return 0; fi
   echo "esperado 401, recebido $code"
   return 1
@@ -1168,7 +1205,7 @@ t_auth_guard() {
 
 t_admin_guard() {
   local code
-  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$NGINX_URL/api/admin/users")"
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${NGINX_TEST_CURL[@]}" "$NGINX_TEST_URL/api/admin/users")"
   if [ "$code" = "401" ]; then return 0; fi
   echo "esperado 401, recebido $code"
   return 1
@@ -1223,6 +1260,7 @@ t_model_inference() {
 run_tests() {
   TEST_RESULTS=()
   log "Executando testes de funcionamento..."
+  configure_nginx_test_target
   run_check "Serviço tributai-backend ativo" t_service tributai-backend
   run_check "Serviço tributai-frontend ativo" t_service tributai-frontend
   run_check "Serviço nginx ativo" t_service nginx
@@ -1335,6 +1373,10 @@ do_install_flow() {
   local active_model
 
   validate_environment
+
+  if [ "$flow_mode" = "update" ]; then
+    load_existing_domain
+  fi
 
   # Restauração: valida hash, leitura e caminhos do backup ANTES de alterar o sistema.
   if [ "$flow_mode" = "restore" ]; then

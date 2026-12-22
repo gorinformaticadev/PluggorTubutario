@@ -8,18 +8,16 @@ Assistente de inteligência artificial local para orientações tributárias (Re
 
 ## Estado atual
 
-**Fases 1 a 8 concluídas:** instalador, autenticação/segurança, Privacy Guard, RAG + chat, atualização tributária, backup pelo painel e testes finais. Veja `RELATORIO_EXECUCAO.md`. Próxima etapa: validação em VPS real (Fase 11).
+**Fases 1 a 8 e Fase 11 (validação em VPS real) concluídas.** Veja `RELATORIO_EXECUCAO.md` para os testes e evidências.
 
-O que existe hoje no repositório:
+O que existe no repositório:
 
-- `install.sh` — instalador autônomo, idempotente, com `--check`, `--restore`, `--update`, `--uninstall`.
-- `backend/` — API NestJS mínima com `/api/health` (banco + Ollama) e migração inicial de usuários/configurações.
-- `frontend/` — página Next.js mínima que mostra o estado dos serviços.
+- `install.sh` — instalador autônomo, idempotente, com `--check`, `--restore`, `--update`, `--uninstall` e `--purge`, HTTPS via Certbot e rollback automático em falha de atualização.
+- `backend/` — API NestJS: saúde, autenticação por sessão (cookie `HttpOnly`), troca obrigatória de senha, bloqueio após 5 falhas, limite de tentativas por IP, gestão de usuários, Privacy Guard, documentos com RAG, chat com Ollama, painel administrativo, feed de atualizações tributárias e backup pelo painel.
+- `frontend/` — Next.js: login, troca de senha, painel, chat, documentos, atualizações, usuários e backup.
 - `deploy/` — templates de systemd e Nginx.
-- `scripts/` — `backup.sh`, `restore.sh`, `update.sh`, `diagnose.sh`.
+- `scripts/` — `backup.sh`, `restore.sh`, `update.sh`, `diagnose.sh`, `test-all.sh`.
 - `docs/` — documentação de instalação e relatórios.
-
-O chat, o painel administrativo, autenticação, Privacy Guard, RAG, atualização tributária e backup completo pelo painel serão implementados nas fases seguintes, na ordem definida no plano.
 
 ## Instalação (Ubuntu/Debian, WSL2 ou VPS)
 
@@ -44,13 +42,17 @@ e reinicie o WSL (`wsl --shutdown`).
 ## Operação
 
 ```bash
-sudo /opt/tributai/scripts/diagnose.sh   # diagnóstico somente leitura
+sudo /opt/tributai/scripts/diagnose.sh   # diagnóstico somente leitura (ciente de HTTPS)
 sudo /opt/tributai/scripts/backup.sh     # gera backup com hash e manifesto
 sudo /opt/tributai/scripts/restore.sh    # restaura o backup válido mais recente
 sudo ./install.sh --update               # backup + atualização + testes (com rollback)
 sudo ./install.sh --uninstall            # remove app/dados; preserva backups
 sudo ./install.sh --uninstall --purge --yes  # remove tudo, inclusive backups
 ```
+
+No `--update`, o domínio é recuperado de `/opt/tributai/config/install.json` e o HTTPS é reaplicado com o certificado existente (não é preciso repetir `--domain`/`--email`). Quando o HTTPS está ativo, os testes do instalador e o `diagnose.sh` acessam o Nginx por `https://<domínio>` com `--resolve` para `127.0.0.1`.
+
+O backup pelo painel (`/backup`, restrito a `SUPER_ADMIN`) executa `/opt/tributai/scripts/backup.sh` como o usuário do serviço `tributai`; o diretório `/opt/tributai/backups` pertence a `tributai:tributai` (700) e os arquivos são criados com permissão 600.
 
 ## Estrutura em produção
 

@@ -22,7 +22,7 @@ ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=@@INSTALL_DIR@@/data @@INSTALL_DIR@@/logs
+ReadWritePaths=@@INSTALL_DIR@@/data @@INSTALL_DIR@@/logs @@INSTALL_DIR@@/backups
 
 [Install]
 WantedBy=multi-user.target

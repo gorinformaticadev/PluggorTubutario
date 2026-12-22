@@ -25,7 +25,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ "$(id -u)" -eq 0 ] || die "Execute o backup como root."
+# Aceita root (backup manual/instalador) ou o usuario do servico tributai (painel).
+if [ "$(id -u)" -ne 0 ] && [ "$(id -un)" != "tributai" ]; then
+  die "Execute o backup como root ou como usuario tributai."
+fi
 command -v tar >/dev/null || die "tar não encontrado."
 command -v sha256sum >/dev/null || die "sha256sum não encontrado."
 

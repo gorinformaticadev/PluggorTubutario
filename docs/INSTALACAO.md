@@ -63,9 +63,9 @@ Opções: `--purge` (com `--uninstall`, apaga backups/modelos), `--clean` (ignor
 9. Configura o SQLite em `/opt/tributai/data/database/tributai.db` e aplica migrations Prisma.
 10. Cria o `SUPER_ADMIN` inicial com senha temporária aleatória (exigida troca no primeiro acesso).
 11. Instala os serviços `tributai-backend` e `tributai-frontend` no systemd.
-12. Configura o Nginx como proxy reverso (porta 80) e HTTPS via Certbot quando há `--domain` e `--email`.
+12. Configura o Nginx como proxy reverso (porta 80) e HTTPS via Certbot quando há `--domain` e `--email`. Em `--update`, o domínio é recuperado de `install.json` e o certificado existente é reaplicado ao Nginx (não é necessário repetir `--domain`/`--email`).
 13. Baixa o modelo do Ollama (padrão `qwen2.5:1.5b`) salvo com `--skip-model`.
-14. Inicia os serviços e executa testes de funcionamento (serviços, API, banco, frontend, Nginx, página de login, proteção das APIs, Ollama e inferência de teste).
+14. Inicia os serviços e executa testes de funcionamento (serviços, API, banco, frontend, Nginx, página de login, proteção das APIs, Ollama e inferência de teste). Quando o HTTPS está ativo, os testes do Nginx usam `https://<domínio>` com `--resolve <domínio>:443:127.0.0.1`.
 
 ## 4. Acesso
 
@@ -92,10 +92,11 @@ Regras de segurança da fase de autenticação:
 
 ## 5. Backup e restauração
 
-- Backups em `/opt/tributai/backups/tributai-backup-<ID>.tar.gz` (+ `.manifest.json`), permissão 600.
+- Backups em `/opt/tributai/backups/tributai-backup-<ID>.tar.gz` (+ `.manifest.json`), permissão 600; diretório `tributai:tributai` 700.
 - Conteúdo: banco de dados (cópia consistente via SQLite), diretórios de dados, configurações e configuração do Nginx. Modelos não são incluídos (opcional).
 - O manifesto contém: identificador, data, versão do sistema, host, arquitetura, tamanho, SHA-256, conteúdo e aviso de segredos.
 - Retenção padrão: 10 backups mais recentes (`TRIBUTAI_BACKUP_KEEP`).
+- Backup pelo painel (`/backup`, restrito a `SUPER_ADMIN`): executa `/opt/tributai/scripts/backup.sh` como usuário `tributai`; o backup manual como root também é aceito.
 
 ## 6. Diagnóstico e logs
 
@@ -123,4 +124,4 @@ O Ollama e os pacotes do sistema não são removidos pela desinstalação.
 | Recomendado para MVP (4–8 GB) | `qwen2.5:1.5b` | ~1,0 GB |
 | Melhor qualidade em português (8–16 GB) | `qwen2.5:3b` ou `llama3.1:8b` | ~2,0 GB / ~4,9 GB |
 
-A troca de modelo pelo painel será implementada na Fase 5/6; por enquanto use `--model` no instalador ou `ollama pull` + edição do `OLLAMA_MODEL` em `backend.env`.
+Para trocar de modelo, use `--model` no instalador ou `ollama pull` + edição de `OLLAMA_MODEL` em `/opt/tributai/config/backend.env` seguida de `systemctl restart tributai-backend` (não há troca pelo painel).
