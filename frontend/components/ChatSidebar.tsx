@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import RobotMascot from './RobotMascot';
 
 type Source = { title: string; score: number };
 type Message = { role: 'user' | 'assistant'; content: string; sources?: Source[] };
@@ -116,11 +117,14 @@ export default function ChatSidebar({
         aria-hidden={!open}
       >
         <header className="chat-drawer-header">
-          <div>
-            <div className="chat-drawer-title">
-              Chat <span>IA</span>
+          <div className="chat-drawer-heading">
+            <RobotMascot className="chat-header-robot" />
+            <div>
+              <div className="chat-drawer-title">
+                Chat <span>IA</span>
+              </div>
+              <div className="chat-drawer-sub">Assistente tributário</div>
             </div>
-            <div className="chat-drawer-sub">Assistente tributário</div>
           </div>
           <div className="chat-drawer-actions">
             {messages.length > 0 ? (
