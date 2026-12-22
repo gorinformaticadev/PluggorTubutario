@@ -58,7 +58,7 @@ export class ChatController {
           const previous = await this.prisma.message.findMany({
             where: { conversationId: existing.id },
             orderBy: { createdAt: 'desc' },
-            take: 2,
+            take: 6,
             select: { role: true, content: true },
           });
           for (const msg of previous.reverse()) {
@@ -82,7 +82,7 @@ export class ChatController {
       conversationId = dto.conversationId;
     }
 
-    const context = await this.rag.search(dto.message, 2);
+    const context = await this.rag.search(dto.message, 2, history);
     const reply = context.length === 0
       ? NO_CONTEXT_REPLY
       : await this.rag.generate(dto.message, context, history);
