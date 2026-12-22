@@ -65,6 +65,19 @@ bash scripts/dev.sh          # sobe backend (3001) e frontend (3000) com recarga
 
 Acesse `http://127.0.0.1:3000`. O script cria o banco local em `.dev/tributai.db`, aplica as migrations e, se o banco estiver vazio, cria o administrador local (`5500000000000` / `DevLocal123!`, configurável por `DEV_ADMIN_PHONE` e `DEV_ADMIN_PASSWORD`). Logs e configuração local ficam em `.dev/`, que não é versionado. O frontend recarrega ao salvar; o backend recompila e reinicia com `tsc --watch` + `node --watch`. Encerre com `Ctrl+C`.
 
+## Base de conhecimento e leitura de links
+
+Na página **Conhecimento** (`/documentos`), o administrador pode cadastrar documentos de dois tipos: `Conhecimento` e `Atualização tributária`.
+
+- **Conteúdo digitado**: cole o texto no campo Conteúdo. Ele é dividido em trechos e indexado para busca.
+- **Link (http/https)**: informe o link em Fonte (ou no Conteúdo). O backend lê a página, extrai o texto principal e também lê páginas relacionadas do mesmo site (artigos, subcategorias, versões) dentro de limites configuráveis. Cada trecho guarda o título e a URL da página de origem. O campo Conteúdo fica opcional e serve como anotação.
+- **Sincronização**: cada documento com link tem o botão **Sincronizar link**; o botão **Sincronizar todos os links** relê todos os links cadastrados. A data da última leitura, o número de páginas lidas e o último erro aparecem no cartão do documento.
+- **Limites** (variáveis de ambiente opcionais): `LINK_MAX_PAGES` (padrão 18 páginas por link), `LINK_MAX_CHARS` (padrão 150000 caracteres por link) e `LINK_PAGE_CHARS` (padrão 12000 caracteres por página).
+- **Segurança**: somente links públicos http/https são aceitos. Endereços locais/privados, redirecionamentos para a rede interna, arquivos binários e páginas muito grandes são bloqueados (proteção SSRF). O Privacy Guard mascara CPF, CNPJ, e-mail, telefone, cartão e RG antes de armazenar.
+- **Páginas que dependem de JavaScript ou exigem login** não retornam texto útil; nesse caso o sistema mostra um erro claro e o administrador pode colar o conteúdo manualmente.
+
+O chat busca os trechos mais relevantes da base (busca lexical BM25 em português, com normalização de acentos, remoção de palavras vazias e radicalização simples) e responde somente com base nesses trechos, citando as fontes. Se a pergunta citar um código/numero ausente da base ou não houver trecho relevante, o chat informa que não encontrou a informação. Embeddings semânticos são opcionais: defina `OLLAMA_EMBED_MODEL` com um modelo de embeddings disponível no Ollama (ex.: `nomic-embed-text`) para somar a busca vetorial à lexical; sem isso, a busca lexical continua funcionando.
+
 ## Estrutura em produção
 
 ```

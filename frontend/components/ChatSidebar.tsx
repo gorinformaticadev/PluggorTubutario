@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import RobotMascot from './RobotMascot';
 
-type Source = { title: string; score: number };
+type Source = { title: string; url?: string | null; score: number };
 type Message = { role: 'user' | 'assistant'; content: string; sources?: Source[] };
 
 export default function ChatSidebar({
@@ -165,7 +165,21 @@ export default function ChatSidebar({
                 <div className="chat-text">{m.content}</div>
                 {m.sources && m.sources.length > 0 ? (
                   <div className="chat-sources">
-                    Fontes: {m.sources.map((s) => `${s.title} (${s.score})`).join(', ')}
+                    <span>Fontes:</span>
+                    <ul>
+                      {m.sources.map((s, j) => (
+                        <li key={j}>
+                          {s.url ? (
+                            <a href={s.url} target="_blank" rel="noopener noreferrer">
+                              {s.title}
+                            </a>
+                          ) : (
+                            s.title
+                          )}{' '}
+                          <span className="chat-source-score">{Math.round(s.score * 100)}%</span>
+                        </li>
+                      ))}
+                    </ul>
                   </div>
                 ) : null}
               </div>

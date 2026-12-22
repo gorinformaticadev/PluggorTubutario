@@ -85,8 +85,8 @@ log "Iniciando backend com recarga automática em http://127.0.0.1:$BACKEND_PORT
 : > "$LOG_DIR/backend-tsc.log"
 (cd "$ROOT_DIR/backend" && npx tsc -p tsconfig.json --watch --preserveWatchOutput >> "$LOG_DIR/backend-tsc.log" 2>&1) &
 PIDS+=($!)
-for _ in $(seq 1 40); do
-  if grep -qE 'Found [0-9]+ error' "$LOG_DIR/backend-tsc.log" 2>/dev/null; then
+for _ in $(seq 1 80); do
+  if grep -q 'Watching for file changes' "$LOG_DIR/backend-tsc.log" 2>/dev/null; then
     break
   fi
   sleep 0.5

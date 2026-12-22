@@ -54,13 +54,17 @@ model Session {
 model Document {
   id          String   @id @default(cuid())
   title       String
-  source      String?  // origem (arquivo, url, manual)
-  content     String   // texto original
-  mimeType    String?  @default("text/plain")
-  type        String   @default("knowledge") // knowledge | update
-  status      String   @default("ready") // ready | processing | error
-  chunkCount  Int      @default(0)
-  createdAt   DateTime @default(now())
+  source        String?  // origem (arquivo, url, manual)
+  content       String   // texto completo usado na busca (anotacoes + conteudo lido do link)
+  notes         String?  // anotacoes digitadas pelo administrador
+  mimeType      String?  @default("text/plain")
+  type          String   @default("knowledge") // knowledge | update
+  status        String   @default("ready") // ready | processing | error
+  chunkCount    Int      @default(0)
+  fetchedPages  Int      @default(0) // paginas lidas do link
+  lastSyncedAt  DateTime? // ultima leitura bem-sucedida do link
+  syncError     String?  // erro da ultima leitura do link
+  createdAt     DateTime @default(now())
   updatedAt   DateTime @updatedAt
   chunks      Chunk[]
 }

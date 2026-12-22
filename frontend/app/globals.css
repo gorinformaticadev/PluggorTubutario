@@ -764,6 +764,21 @@ code {
   word-break: break-word;
 }
 
+.doc-source a {
+  color: inherit;
+  text-decoration: underline;
+}
+
+.doc-sync-error {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(220, 38, 38, 0.08);
+  color: #b91c1c;
+  font-size: 12px;
+  word-break: break-word;
+}
+
 .doc-meta {
   display: flex;
   flex-wrap: wrap;
@@ -1212,6 +1227,23 @@ code {
   border-top: 1px dashed var(--border);
   font-size: 11.5px;
   color: var(--muted);
+}
+
+.chat-sources ul {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 2px;
+}
+
+.chat-sources a {
+  color: inherit;
+  text-decoration: underline;
+  word-break: break-word;
+}
+
+.chat-source-score {
+  opacity: 0.75;
 }
 
 .chat-typing {

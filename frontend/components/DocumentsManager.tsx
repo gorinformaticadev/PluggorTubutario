@@ -9,6 +9,9 @@ type Doc = {
   type: string;
   status: string;
   chunkCount: number;
+  fetchedPages?: number;
+  lastSyncedAt?: string | null;
+  syncError?: string | null;
   createdAt: string;
   updatedAt?: string;
 };
@@ -21,6 +24,10 @@ function errorMessage(value: unknown, fallback: string): string {
     return Array.isArray(payload.message) ? payload.message.join(' ') : payload.message;
   }
   return fallback;
+}
+
+function isHttpUrl(value: string): boolean {
+  return /^https?:\/\/\S+$/i.test(value.trim());
 }
 
 export default function DocumentsManager({ isAdmin }: { isAdmin: boolean }) {
@@ -37,6 +44,7 @@ export default function DocumentsManager({ isAdmin }: { isAdmin: boolean }) {
   const [saving, setSaving] = useState(false);
   const [loadingDoc, setLoadingDoc] = useState(false);
   const [busyId, setBusyId] = useState('');
+  const [syncingAll, setSyncingAll] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -72,13 +80,15 @@ export default function DocumentsManager({ isAdmin }: { isAdmin: boolean }) {
           id: string;
           title: string;
           source: string | null;
+          notes?: string | null;
           content: string;
           type: string;
+          fetchedPages?: number;
         };
         setEditingId(doc.id);
         setTitle(doc.title ?? '');
         setSource(doc.source ?? '');
-        setContent(doc.content ?? '');
+        setContent(doc.notes ?? (doc.fetchedPages && doc.fetchedPages > 0 ? '' : doc.content ?? ''));
         setType(doc.type === 'update' ? 'update' : 'knowledge');
         window.scrollTo({ top: 0, behavior: 'smooth' });
       } catch (err) {
@@ -109,10 +119,13 @@ export default function DocumentsManager({ isAdmin }: { isAdmin: boolean }) {
     setContent('');
   }
 
+  const hasLink = isHttpUrl(source) || isHttpUrl(content);
+  const canSave = Boolean(title.trim() && (content.trim() || hasLink));
+
   async function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!title.trim() || !content.trim()) {
-      setError('Informe o título e o conteúdo do documento.');
+    if (!title.trim() || (!content.trim() && !hasLink)) {
+      setError('Informe o título e o conteúdo ou um link http(s) na fonte.');
       return;
     }
     setSaving(true);
@@ -134,7 +147,13 @@ export default function DocumentsManager({ isAdmin }: { isAdmin: boolean }) {
       if (!res.ok) {
         throw new Error(errorMessage(data, 'Falha ao salvar documento.'));
       }
-      setSuccess(editingId ? 'Documento atualizado com sucesso.' : 'Documento adicionado com sucesso.');
+      const pages = Number(data?.fetchedPages ?? 0);
+      const linkNote = pages > 0 ? ` ${pages} página(s) do link lida(s) e guardada(s) na base.` : '';
+      setSuccess(
+        editingId
+          ? `Documento atualizado com sucesso.${linkNote}`
+          : `Documento adicionado com sucesso.${linkNote}`,
+      );
       setEditingId(null);
       setTitle('');
       setSource('');
@@ -145,6 +164,67 @@ export default function DocumentsManager({ isAdmin }: { isAdmin: boolean }) {
       setError(err instanceof Error ? err.message : 'Falha ao salvar documento.');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function syncOne(doc: Doc) {
+    setBusyId(doc.id);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await fetch(`/api/documents/${doc.id}/sync`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(errorMessage(data, 'Falha ao sincronizar o link.'));
+      }
+      setSuccess(
+        `Link de "${doc.title}" sincronizado: ${Number(data?.fetchedPages ?? 0)} página(s) lida(s), ${Number(data?.chunkCount ?? 0)} trecho(s) na base.`,
+      );
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao sincronizar o link.');
+      await load();
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  async function syncAll() {
+    if (!window.confirm('Ler novamente todos os links cadastrados e atualizar a base de conhecimento?')) {
+      return;
+    }
+    setSyncingAll(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await fetch('/api/documents/sync-links', {
+        method: 'POST',
+        credentials: 'include',
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(errorMessage(data, 'Falha ao sincronizar links.'));
+      }
+      const failed = Number(data?.failed ?? 0);
+      const detail =
+        Array.isArray(data?.results) && failed > 0
+          ? ` Falhas: ${data.results
+              .filter((r: { ok: boolean }) => !r.ok)
+              .map((r: { title: string; error?: string }) => `${r.title} (${r.error ?? 'erro'})`)
+              .join('; ')}`
+          : '';
+      setSuccess(`${Number(data?.synced ?? 0)} link(s) sincronizado(s).${detail}`);
+      if (failed > 0) {
+        setError(`${failed} link(s) não puderam ser lidos.${detail}`);
+      }
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao sincronizar links.');
+    } finally {
+      setSyncingAll(false);
     }
   }
 
@@ -177,6 +257,7 @@ export default function DocumentsManager({ isAdmin }: { isAdmin: boolean }) {
   }
 
   const filtered = filter === 'all' ? docs : docs.filter((d) => d.type === filter);
+  const linkDocs = docs.filter((d) => d.source && isHttpUrl(d.source));
 
   return (
     <div className="stack">
@@ -202,8 +283,9 @@ export default function DocumentsManager({ isAdmin }: { isAdmin: boolean }) {
             <div>
               <h2>{editingId ? 'Editar documento' : 'Novo documento'}</h2>
               <p className="hint">
-                Escolha o tipo &ldquo;Atualização tributária&rdquo; para que o documento apareça na
-                página de atualizações.
+                Se a fonte for um link (http/https), o sistema lê a página e os artigos relacionados
+                do mesmo site e guarda o texto na base de conhecimento para o chat usar. Nesse caso, o
+                campo Conteúdo é opcional e serve como anotação.
               </p>
             </div>
             {editingId ? <span className="badge badge-info">Editando</span> : null}
@@ -230,34 +312,39 @@ export default function DocumentsManager({ isAdmin }: { isAdmin: boolean }) {
               </label>
             </div>
             <label className="field">
-              <span>Fonte (opcional)</span>
+              <span>Fonte (link ou referência)</span>
               <input
                 value={source}
                 onChange={(e) => setSource(e.target.value)}
-                placeholder="Ex.: Diário Oficial, site da Receita Federal"
+                placeholder="Ex.: https://bdc.gdoor.com.br/categorias/manuais/"
                 maxLength={500}
               />
             </label>
             <label className="field">
-              <span>Conteúdo</span>
+              <span>Conteúdo {hasLink ? '(opcional — anotações)' : ''}</span>
               <textarea
                 value={content}
                 onChange={(e) => setContent(e.target.value)}
-                placeholder="Cole ou escreva o conteúdo do documento..."
-                rows={9}
-                required
+                placeholder={
+                  hasLink
+                    ? 'Opcional: escreva uma orientação ou cole um trecho. O conteúdo do link será lido automaticamente.'
+                    : 'Cole ou escreva o conteúdo do documento...'
+                }
+                rows={hasLink ? 4 : 9}
               />
             </label>
             <div className="form-actions">
               <button
                 className="btn btn-primary"
                 type="submit"
-                disabled={saving || loadingDoc || !title.trim() || !content.trim()}
+                disabled={saving || loadingDoc || !canSave}
               >
                 {loadingDoc
                   ? 'Carregando...'
                   : saving
-                    ? 'Salvando...'
+                    ? hasLink
+                      ? 'Lendo link e salvando...'
+                      : 'Salvando...'
                     : editingId
                       ? 'Salvar alterações'
                       : 'Adicionar documento'}
@@ -302,6 +389,16 @@ export default function DocumentsManager({ isAdmin }: { isAdmin: boolean }) {
                 {label}
               </button>
             ))}
+            {isAdmin && linkDocs.length > 0 ? (
+              <button
+                type="button"
+                className="btn btn-small"
+                onClick={() => void syncAll()}
+                disabled={syncingAll || Boolean(busyId)}
+              >
+                {syncingAll ? 'Sincronizando links...' : 'Sincronizar todos os links'}
+              </button>
+            ) : null}
           </div>
         </div>
 
@@ -329,11 +426,35 @@ export default function DocumentsManager({ isAdmin }: { isAdmin: boolean }) {
                   </span>
                 </div>
                 <h3 className="doc-title">{doc.title}</h3>
-                {doc.source ? <p className="doc-source">Fonte: {doc.source}</p> : null}
+                {doc.source ? (
+                  <p className="doc-source">
+                    Fonte:{' '}
+                    {isHttpUrl(doc.source) ? (
+                      <a href={doc.source} target="_blank" rel="noopener noreferrer">
+                        {doc.source}
+                      </a>
+                    ) : (
+                      doc.source
+                    )}
+                  </p>
+                ) : null}
                 <div className="doc-meta">
                   <span>{doc.chunkCount} trechos</span>
+                  {doc.fetchedPages && doc.fetchedPages > 0 ? (
+                    <span>{doc.fetchedPages} página(s) lida(s)</span>
+                  ) : null}
                   <span>{new Date(doc.createdAt).toLocaleDateString('pt-BR')}</span>
                 </div>
+                {doc.lastSyncedAt ? (
+                  <p className="hint">
+                    Link lido em {new Date(doc.lastSyncedAt).toLocaleString('pt-BR')}
+                  </p>
+                ) : null}
+                {doc.syncError ? (
+                  <p className="doc-sync-error" role="alert">
+                    Última leitura falhou: {doc.syncError}
+                  </p>
+                ) : null}
                 {isAdmin ? (
                   <div className="actions">
                     <button
@@ -344,11 +465,21 @@ export default function DocumentsManager({ isAdmin }: { isAdmin: boolean }) {
                     >
                       Editar
                     </button>
+                    {doc.source && isHttpUrl(doc.source) ? (
+                      <button
+                        className="btn btn-small"
+                        type="button"
+                        onClick={() => void syncOne(doc)}
+                        disabled={Boolean(busyId) || syncingAll}
+                      >
+                        {busyId === doc.id ? 'Lendo link...' : 'Sincronizar link'}
+                      </button>
+                    ) : null}
                     <button
                       className="btn btn-small btn-danger-ghost"
                       type="button"
                       onClick={() => void remove(doc)}
-                      disabled={busyId === doc.id}
+                      disabled={busyId === doc.id || syncingAll}
                     >
                       Excluir
                     </button>

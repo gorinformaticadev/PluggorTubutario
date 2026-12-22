@@ -12,8 +12,12 @@ import {
 import { IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import type { RequestLike } from '../auth/auth.types';
-import { RagService } from '../rag/rag.service';
+import { ChatTurn, RagService } from '../rag/rag.service';
 import { PrismaService } from '../prisma/prisma.service';
+
+const NO_CONTEXT_REPLY =
+  'Não encontrei informações sobre isso na base de conhecimento cadastrada. ' +
+  'Reformule a pergunta ou peça ao administrador para adicionar um documento ou link sobre o assunto.';
 
 class ChatDto {
   @IsString()
@@ -42,22 +46,26 @@ export class ChatController {
       throw new UnauthorizedException('Não autenticado.');
     }
 
-    const context = await this.rag.search(dto.message, 3);
-    const contextText = context.map((c) => c.content).join('\n\n---\n\n');
-    const reply = await this.rag.generate(dto.message, contextText);
-    const sources = context.map((c) => ({
-      title: c.documentTitle,
-      score: Number(c.score.toFixed(2)),
-    }));
-
+    let conversationId: string | undefined;
+    const history: ChatTurn[] = [];
     try {
-      let conversationId: string | undefined;
       if (dto.conversationId) {
         const existing = await this.prisma.conversation.findFirst({
           where: { id: dto.conversationId, userId },
         });
         if (existing) {
           conversationId = existing.id;
+          const previous = await this.prisma.message.findMany({
+            where: { conversationId: existing.id },
+            orderBy: { createdAt: 'desc' },
+            take: 2,
+            select: { role: true, content: true },
+          });
+          for (const msg of previous.reverse()) {
+            if (msg.role === 'user' || msg.role === 'assistant') {
+              history.push({ role: msg.role, content: msg.content });
+            }
+          }
         }
       }
       if (!conversationId) {
@@ -70,21 +78,38 @@ export class ChatController {
         where: { id: conversationId },
         data: { updatedAt: new Date() },
       });
-      await this.prisma.message.createMany({
-        data: [
-          { conversationId, role: 'user', content: dto.message },
-          {
-            conversationId,
-            role: 'assistant',
-            content: reply,
-            sources: context.map((c) => c.chunkId).join(','),
-          },
-        ],
-      });
-      return { reply, conversationId, sources };
     } catch {
-      return { reply, conversationId: dto.conversationId, sources };
+      conversationId = dto.conversationId;
     }
+
+    const context = await this.rag.search(dto.message, 2);
+    const reply = context.length === 0
+      ? NO_CONTEXT_REPLY
+      : await this.rag.generate(dto.message, context, history);
+    const sources = context.map((c) => ({
+      title: c.documentTitle,
+      url: c.source,
+      score: Number(c.score.toFixed(2)),
+    }));
+
+    if (conversationId) {
+      try {
+        await this.prisma.message.createMany({
+          data: [
+            { conversationId, role: 'user', content: dto.message },
+            {
+              conversationId,
+              role: 'assistant',
+              content: reply,
+              sources: context.map((c) => c.chunkId).join(','),
+            },
+          ],
+        });
+      } catch {
+        // A resposta ainda e devolvida mesmo se falhar o historico.
+      }
+    }
+    return { reply, conversationId, sources };
   }
 
   @Get('conversations')
