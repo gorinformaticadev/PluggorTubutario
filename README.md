@@ -54,6 +54,17 @@ No `--update`, o domínio é recuperado de `/opt/tributai/config/install.json` e
 
 O backup pelo painel (`/backup`, restrito a `SUPER_ADMIN`) executa `/opt/tributai/scripts/backup.sh` como o usuário do serviço `tributai`; o diretório `/opt/tributai/backups` pertence a `tributai:tributai` (700) e os arquivos são criados com permissão 600.
 
+## Desenvolvimento local
+
+Para desenvolver e testar sem atualizar o VPS:
+
+```bash
+ollama pull qwen2.5:1.5b     # uma vez; modelo local para o chat
+bash scripts/dev.sh          # sobe backend (3001) e frontend (3000) com recarga automática
+```
+
+Acesse `http://127.0.0.1:3000`. O script cria o banco local em `.dev/tributai.db`, aplica as migrations e, se o banco estiver vazio, cria o administrador local (`5500000000000` / `DevLocal123!`, configurável por `DEV_ADMIN_PHONE` e `DEV_ADMIN_PASSWORD`). Logs e configuração local ficam em `.dev/`, que não é versionado. O frontend recarrega ao salvar; o backend recompila e reinicia com `tsc --watch` + `node --watch`. Encerre com `Ctrl+C`.
+
 ## Estrutura em produção
 
 ```

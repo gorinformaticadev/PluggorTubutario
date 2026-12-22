@@ -10,5 +10,8 @@ frontend/node_modules/
 backend/dist/
 frontend/.next/
 
+# Ambiente de desenvolvimento local (banco, logs e segredos locais)
+.dev/
+
 # Freebuff agent working directory
 .freebuff/
