@@ -1,4 +1,14 @@
-import { IsNotEmpty, IsString, MaxLength } from 'class-validator';
+import { IsBoolean, IsNotEmpty, IsString, MaxLength } from 'class-validator';
+
+export class AcceptTermsDto {
+  @IsBoolean()
+  accepted!: boolean;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(20)
+  version!: string;
+}
 
 export class LoginDto {
   @IsString()

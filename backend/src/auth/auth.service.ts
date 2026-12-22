@@ -250,6 +250,30 @@ export class AuthService {
     ]);
   }
 
+  async acceptTerms(userId: string, version: string, context: LoginContext): Promise<User> {
+    const now = new Date();
+    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    if (!user || !user.active) {
+      throw new UnauthorizedException('Sessão inválida.');
+    }
+    const [updated] = await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id: userId },
+        data: { termsAcceptedVersion: version, termsAcceptedAt: now },
+      }),
+      this.prisma.termAcceptance.create({
+        data: {
+          userId,
+          version,
+          acceptedAt: now,
+          ip: context.ip.slice(0, 64),
+          userAgent: context.userAgent.slice(0, 255),
+        },
+      }),
+    ]);
+    return updated;
+  }
+
   async revokeUserSessions(userId: string): Promise<void> {
     await this.prisma.session.updateMany({
       where: { userId, revokedAt: null },

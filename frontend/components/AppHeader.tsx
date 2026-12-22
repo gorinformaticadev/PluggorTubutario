@@ -47,6 +47,9 @@ export default function AppHeader({
           <Link className={linkClass('/trocar-senha')} href="/trocar-senha">
             Alterar senha
           </Link>
+          <Link className={linkClass('/termos')} href="/termos">
+            Termos
+          </Link>
         </nav>
         <div className="topbar-actions">
           <span className="user-chip">

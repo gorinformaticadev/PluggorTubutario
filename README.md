@@ -14,7 +14,7 @@ O que existe no repositório:
 
 - `install.sh` — instalador autônomo, idempotente, com `--check`, `--restore`, `--update`, `--uninstall` e `--purge`, HTTPS via Certbot e rollback automático em falha de atualização.
 - `backend/` — API NestJS: saúde, autenticação por sessão (cookie `HttpOnly`), troca obrigatória de senha, bloqueio após 5 falhas, limite de tentativas por IP, gestão de usuários, Privacy Guard, documentos com RAG, chat com Ollama, painel administrativo, feed de atualizações tributárias e backup pelo painel.
-- `frontend/` — Next.js: login, troca de senha, painel, chat, documentos, atualizações, usuários e backup.
+- `frontend/` — Next.js: login, troca de senha, aceite dos Termos de Uso e Privacidade (LGPD) no primeiro acesso, painel, chat, documentos, atualizações, usuários e backup.
 - `deploy/` — templates de systemd e Nginx.
 - `scripts/` — `backup.sh`, `restore.sh`, `update.sh`, `diagnose.sh`, `test-all.sh`.
 - `docs/` — documentação de instalação e relatórios.

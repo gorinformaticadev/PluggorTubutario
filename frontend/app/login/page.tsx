@@ -1,13 +1,16 @@
 import { redirect } from 'next/navigation';
 import LoginForm from '@/components/LoginForm';
 import { getMe } from '@/lib/api';
+import { hasAcceptedCurrentTerms } from '@/lib/terms';
 
 export const dynamic = 'force-dynamic';
 
 export default async function LoginPage() {
   const me = await getMe();
   if (me) {
-    redirect(me.mustChangePassword ? '/trocar-senha' : '/');
+    redirect(
+      me.mustChangePassword ? '/trocar-senha' : hasAcceptedCurrentTerms(me) ? '/' : '/termos',
+    );
   }
 
   return (
@@ -19,7 +22,8 @@ export default async function LoginPage() {
         <p className="subtitle">Acesso restrito. Informe seu telefone e sua senha para entrar.</p>
         <LoginForm />
         <p className="note">
-          Não há cadastro público. Novos usuários são criados pelo administrador do sistema.
+          No primeiro acesso, será necessário ler e aceitar os Termos de Uso e Privacidade (LGPD).
+          Não há cadastro público: novos usuários são criados pelo administrador do sistema.
         </p>
       </section>
     </main>

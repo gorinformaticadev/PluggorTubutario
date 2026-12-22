@@ -7,6 +7,8 @@ export interface AuthUser {
   active: boolean;
   mustChangePassword: boolean;
   lockedUntil: string | null;
+  termsAcceptedVersion: string | null;
+  termsAcceptedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }

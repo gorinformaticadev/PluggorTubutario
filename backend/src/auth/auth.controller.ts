@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -9,8 +10,13 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { AuthService } from './auth.service';
-import { ChangePasswordDto, LoginDto } from './auth.dto';
-import { AllowPasswordChange, AuthGuard } from './auth.guard';
+import { AcceptTermsDto, ChangePasswordDto, LoginDto } from './auth.dto';
+import {
+  AllowPasswordChange,
+  AllowTermsAcceptance,
+  AuthGuard,
+} from './auth.guard';
+import { CURRENT_TERMS_VERSION } from './terms';
 import {
   buildSessionCookie,
   clearSessionCookie,
@@ -47,6 +53,7 @@ export class AuthController {
   @Get('me')
   @UseGuards(AuthGuard)
   @AllowPasswordChange()
+  @AllowTermsAcceptance()
   me(@Req() req: RequestLike): Record<string, unknown> {
     if (!req.user) {
       return { user: null };
@@ -58,6 +65,7 @@ export class AuthController {
   @HttpCode(200)
   @UseGuards(AuthGuard)
   @AllowPasswordChange()
+  @AllowTermsAcceptance()
   async logout(
     @Req() req: RequestLike,
     @Res({ passthrough: true }) res: ResponseLike,
@@ -73,6 +81,7 @@ export class AuthController {
   @HttpCode(200)
   @UseGuards(AuthGuard)
   @AllowPasswordChange()
+  @AllowTermsAcceptance()
   async changePassword(
     @Body() dto: ChangePasswordDto,
     @Req() req: RequestLike,
@@ -87,5 +96,31 @@ export class AuthController {
       dto.newPassword,
     );
     return { ok: true };
+  }
+
+  @Post('accept-terms')
+  @HttpCode(200)
+  @UseGuards(AuthGuard)
+  @AllowTermsAcceptance()
+  async acceptTerms(
+    @Body() dto: AcceptTermsDto,
+    @Req() req: RequestLike,
+  ): Promise<Record<string, unknown>> {
+    if (!req.user) {
+      return { ok: false, user: null };
+    }
+    if (!dto.accepted) {
+      throw new BadRequestException('É necessário marcar o aceite dos termos para continuar.');
+    }
+    if (dto.version !== CURRENT_TERMS_VERSION) {
+      throw new BadRequestException(
+        'A versão dos termos foi atualizada. Recarregue a página e leia novamente.',
+      );
+    }
+    const user = await this.auth.acceptTerms(req.user.id, dto.version, {
+      ip: clientIp(req),
+      userAgent: headerString(req.headers['user-agent']),
+    });
+    return { ok: true, user: toPublicUser(user) };
   }
 }

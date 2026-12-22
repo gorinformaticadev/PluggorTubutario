@@ -3,6 +3,7 @@
 import { useRouter } from 'next/navigation';
 import { useState } from 'react';
 import { apiFetch } from '@/lib/client';
+import { hasAcceptedCurrentTerms } from '@/lib/terms';
 
 export default function LoginForm() {
   const router = useRouter();
@@ -16,11 +17,18 @@ export default function LoginForm() {
     setError('');
     setLoading(true);
     try {
-      const data = await apiFetch<{ user: { mustChangePassword: boolean } }>('/api/auth/login', {
+      const data = await apiFetch<{
+        user: { mustChangePassword: boolean; termsAcceptedVersion: string | null };
+      }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({ phone, password }),
       });
-      router.replace(data.user.mustChangePassword ? '/trocar-senha' : '/');
+      const nextPath = data.user.mustChangePassword
+        ? '/trocar-senha'
+        : hasAcceptedCurrentTerms(data.user)
+          ? '/'
+          : '/termos';
+      router.replace(nextPath);
       router.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Não foi possível entrar.');

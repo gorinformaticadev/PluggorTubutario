@@ -9,6 +9,8 @@ export interface AuthUser {
   active: boolean;
   mustChangePassword: boolean;
   lockedUntil: Date | null;
+  termsAcceptedVersion: string | null;
+  termsAcceptedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -20,6 +22,8 @@ export interface PublicUser {
   active: boolean;
   mustChangePassword: boolean;
   lockedUntil: string | null;
+  termsAcceptedVersion: string | null;
+  termsAcceptedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -37,7 +41,21 @@ export interface ResponseLike {
   setHeader(name: string, value: string): void;
 }
 
-export function toPublicUser(user: Pick<User, 'id' | 'phone' | 'role' | 'active' | 'mustChangePassword' | 'lockedUntil' | 'createdAt' | 'updatedAt'>): PublicUser {
+export function toPublicUser(
+  user: Pick<
+    User,
+    | 'id'
+    | 'phone'
+    | 'role'
+    | 'active'
+    | 'mustChangePassword'
+    | 'lockedUntil'
+    | 'termsAcceptedVersion'
+    | 'termsAcceptedAt'
+    | 'createdAt'
+    | 'updatedAt'
+  >,
+): PublicUser {
   return {
     id: user.id,
     phone: user.phone,
@@ -45,6 +63,8 @@ export function toPublicUser(user: Pick<User, 'id' | 'phone' | 'role' | 'active'
     active: user.active,
     mustChangePassword: user.mustChangePassword,
     lockedUntil: user.lockedUntil ? user.lockedUntil.toISOString() : null,
+    termsAcceptedVersion: user.termsAcceptedVersion ?? null,
+    termsAcceptedAt: user.termsAcceptedAt ? user.termsAcceptedAt.toISOString() : null,
     createdAt: user.createdAt.toISOString(),
     updatedAt: user.updatedAt.toISOString(),
   };

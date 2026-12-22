@@ -36,6 +36,8 @@ export class UsersService {
     mustChangePassword: boolean;
     failedLoginAttempts: number;
     lockedUntil: Date | null;
+    termsAcceptedVersion: string | null;
+    termsAcceptedAt: Date | null;
     createdAt: Date;
     updatedAt: Date;
   }): AdminUserView {

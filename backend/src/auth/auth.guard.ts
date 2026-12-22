@@ -14,10 +14,15 @@ import {
   SESSION_COOKIE,
   type RequestLike,
 } from './auth.types';
+import { hasAcceptedCurrentTerms } from './terms';
 
 export const ALLOW_PASSWORD_CHANGE_KEY = 'allowPasswordChange';
 export const AllowPasswordChange = () =>
   SetMetadata(ALLOW_PASSWORD_CHANGE_KEY, true);
+
+export const ALLOW_TERMS_ACCEPTANCE_KEY = 'allowTermsAcceptance';
+export const AllowTermsAcceptance = () =>
+  SetMetadata(ALLOW_TERMS_ACCEPTANCE_KEY, true);
 
 export const ROLES_KEY = 'roles';
 export const Roles = (...roles: string[]) => SetMetadata(ROLES_KEY, roles);
@@ -65,6 +70,18 @@ export class AuthGuard implements CanActivate {
         statusCode: 403,
         code: 'PASSWORD_CHANGE_REQUIRED',
         message: 'É obrigatório trocar a senha antes de continuar.',
+      });
+    }
+
+    const allowTermsAcceptance = this.reflector.getAllAndOverride<boolean>(
+      ALLOW_TERMS_ACCEPTANCE_KEY,
+      [context.getHandler(), context.getClass()],
+    );
+    if (!allowTermsAcceptance && !hasAcceptedCurrentTerms(session.user)) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        code: 'TERMS_ACCEPTANCE_REQUIRED',
+        message: 'É obrigatório aceitar os Termos de Uso e Privacidade (LGPD) antes de continuar.',
       });
     }
     return true;
