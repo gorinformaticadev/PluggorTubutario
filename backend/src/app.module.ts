@@ -17,6 +17,7 @@ import { MemoryModule } from './memory/memory.module';
 import { AuditModule } from './audit/audit.module';
 import { DeletionModule } from './deletion/deletion.module';
 import { LlmModule } from './llm/llm.module';
+import { GovernanceModule } from './governance/governance.module';
 
 @Module({
   imports: [
@@ -27,6 +28,7 @@ import { LlmModule } from './llm/llm.module';
     AuditModule,
     DeletionModule,
     LlmModule,
+    GovernanceModule,
   ],
   controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController],
   providers: [UsersService, PrivacyService, RagService],
