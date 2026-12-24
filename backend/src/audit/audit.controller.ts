@@ -1,4 +1,4 @@
-import { Controller, Get, Query, UseGuards, Req, ForbiddenException } from '@nestjs/common';
+import { Controller, Get, Query, UseGuards, Req, ForbiddenException, Inject, forwardRef } from '@nestjs/common';
 import { AuditService } from './audit.service';
 import { AuthGuard } from '../auth/auth.guard';
 import { OrganizationsService } from '../organizations/organizations.service';
@@ -9,7 +9,7 @@ import type { RequestLike } from '../auth/auth.types';
 export class AuditController {
   constructor(
     private readonly audit: AuditService,
-    private readonly orgs: OrganizationsService,
+    @Inject(forwardRef(() => OrganizationsService)) private readonly orgs: OrganizationsService,
   ) {}
 
   @Get('events')

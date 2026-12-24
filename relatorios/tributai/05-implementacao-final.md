@@ -56,7 +56,7 @@ Validado via SQL bruto (trigger levanta erro "AuditEvent is append-only").
 
 - `npm run build` (backend): OK (com `NODE_OPTIONS=--max-old-space-size=4096`).
 - `npm run build` (frontend): OK (13 rotas).
-- `npm test` (backend): 6/6 pass (smoke + integridade de triggers).
+- `npm test` (backend): 12/12 pass (smoke + integridade de triggers + HTTP de integração).
 - `prisma migrate deploy`: OK em banco novo e banco com dados anteriores (9 migrações).
 - `prisma generate`: OK.
 

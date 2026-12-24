@@ -55,14 +55,10 @@ export class ChatController {
 
     // Autorização de escopo organizacional a partir da sessão.
     let orgId: string | null = dto.orgId ?? null;
-    let orgIds: string[] = [];
     if (orgId) {
       await this.orgs.assertMembership(userId, orgId, 'USER');
-      orgIds = [orgId];
-    } else {
-      const memberships = await this.orgs.listUserOrgs(userId);
-      orgIds = memberships.map((m: any) => m.orgId);
     }
+    let orgIds: string[] = orgId ? [orgId] : [];
 
     let conversationId: string | undefined;
     const history: ChatTurn[] = [];
@@ -73,9 +69,12 @@ export class ChatController {
         });
         if (existing) {
           conversationId = existing.id;
-          if (existing.orgId && existing.orgId !== orgId) {
-            // mantém escopo da conversa existente
+          // Validar membership atual da organização da conversa existente.
+          if (existing.orgId) {
+            await this.orgs.assertMembership(userId, existing.orgId, 'USER');
             orgId = existing.orgId;
+          } else {
+            orgId = null;
           }
           const previous = await this.prisma.message.findMany({
             where: { conversationId: existing.id },
@@ -104,7 +103,13 @@ export class ChatController {
       conversationId = dto.conversationId;
     }
 
-    const context = await this.rag.search(dto.message, 2, history, { orgIds });
+    if (!orgIds.length) {
+      const memberships = await this.orgs.listUserOrgs(userId);
+      orgIds = memberships.map((m: any) => m.orgId);
+    }
+    if (orgId && !orgIds.includes(orgId)) orgIds = [orgId, ...orgIds];
+    // Sem org específica: incluir globais implicitamente no RagService (orgId null).
+    const context = await this.rag.search(dto.message, 2, history, { orgIds, orgId: orgId ?? undefined });
     const reply = context.length === 0
       ? NO_CONTEXT_REPLY
       : await this.rag.generate(dto.message, context, history);

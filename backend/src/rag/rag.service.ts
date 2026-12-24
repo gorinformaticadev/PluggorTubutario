@@ -496,7 +496,7 @@ export class RagService {
 
     const docFilter: any = { status: 'ready' };
     if (scope?.orgId) {
-      docFilter.orgId = scope.orgId;
+      docFilter.OR = [{ orgId: null }, { orgId: scope.orgId }];
     } else if (scope?.orgIds && scope.orgIds.length > 0) {
       docFilter.OR = [{ orgId: null }, { orgId: { in: scope.orgIds } }];
     } else {

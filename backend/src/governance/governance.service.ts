@@ -11,9 +11,18 @@ export class GovernanceService {
     private readonly audit: AuditService,
   ) {}
 
-  private async get(id: string) {
+  private async get(id: string, userId?: string) {
     const k = await this.prisma.sharedKnowledge.findUnique({ where: { id } });
     if (!k || k.deletedAt) throw new NotFoundException('Conhecimento não encontrado.');
+    if (userId && k.orgId) {
+      await this.orgs.assertMembership(userId, k.orgId, 'USER');
+    }
+    if (userId && !k.orgId) {
+      const globalAdmin = await this.isGlobalAdmin(userId);
+      if (!globalAdmin && !['approved', 'published'].includes(k.status)) {
+        throw new NotFoundException('Conhecimento não encontrado.');
+      }
+    }
     return k;
   }
 
@@ -45,7 +54,7 @@ export class GovernanceService {
   }
 
   async submitForReview(userId: string, id: string) {
-    const k = await this.get(id);
+    const k = await this.get(id, userId);
     if (k.createdByUserId !== userId) throw new ForbiddenException('Apenas o autor pode submeter.');
     if (k.status !== 'draft' && k.status !== 'rejected') throw new ForbiddenException('Estado inválido para submissão.');
     return this.prisma.$transaction(async (tx) => {
@@ -60,7 +69,7 @@ export class GovernanceService {
   }
 
   async approve(userId: string, orgId: string | null, id: string) {
-    const k = await this.get(id);
+    const k = await this.get(id, userId);
     if (orgId && k.orgId !== orgId) throw new ForbiddenException('Escopo inválido.');
     if (k.status !== 'pending_review') throw new ForbiddenException('Apenas conhecimento pendente pode ser aprovado.');
     if (k.createdByUserId === userId) throw new ForbiddenException('O autor não pode aprovar seu próprio conteúdo (revisão independente).');
@@ -80,7 +89,7 @@ export class GovernanceService {
   }
 
   async publish(userId: string, id: string) {
-    const k = await this.get(id);
+    const k = await this.get(id, userId);
     if (k.status !== 'approved') throw new ForbiddenException('Apenas conhecimento aprovado pode ser publicado.');
     await this.assertCanManageOrg(userId, k.orgId);
     return this.prisma.$transaction(async (tx) => {
@@ -98,7 +107,7 @@ export class GovernanceService {
   }
 
   async reject(userId: string, id: string, reason?: string) {
-    const k = await this.get(id);
+    const k = await this.get(id, userId);
     if (k.status !== 'pending_review') throw new ForbiddenException('Apenas conhecimento pendente pode ser rejeitado.');
     await this.assertCanManageOrg(userId, k.orgId);
     return this.prisma.$transaction(async (tx) => {
@@ -126,15 +135,33 @@ export class GovernanceService {
       if (!globalAdmin) await this.orgs.assertMembership(userId, orgId, 'USER');
       where.orgId = orgId;
     } else if (!globalAdmin) {
-      // apenas orgs do usuário
       const memberships = await this.prisma.membership.findMany({ where: { userId, active: true }, select: { orgId: true } });
-      where.orgId = { in: memberships.map((m) => m.orgId) };
+      const orgIds = memberships.map((m) => m.orgId);
+      where.OR = [{ orgId: null }, { orgId: { in: orgIds } }];
+      // não-admin só vê publicado/aprovado no escopo global
+      if (!status) {
+        where.status = { in: ['approved', 'published'] };
+      }
+    }
+    if (!globalAdmin) {
+      let canSeeDrafts = false;
+      if (orgId) {
+        try {
+          await this.orgs.assertMembership(userId, orgId, 'ADMIN');
+          canSeeDrafts = true;
+        } catch {
+          canSeeDrafts = false;
+        }
+      }
+      if (!canSeeDrafts) {
+        where.status = { in: ['approved', 'published'] };
+      }
     }
     return this.prisma.sharedKnowledge.findMany({ where, orderBy: { updatedAt: 'desc' } });
   }
 
   async remove(userId: string, id: string) {
-    const k = await this.get(id);
+    const k = await this.get(id, userId);
     // autor ou admin da org/global pode remover
     const isAuthor = k.createdByUserId === userId;
     if (!isAuthor) await this.assertCanManageOrg(userId, k.orgId);

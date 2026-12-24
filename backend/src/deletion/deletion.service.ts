@@ -8,21 +8,42 @@ import { createHmac } from 'crypto';
 export class DeletionService {
   private readonly hmacKey: string;
   private readonly keyVersion = 'hmac-sha256-v1';
+  private readonly keyRing = new Map<string, string>();
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly orgs: OrganizationsService,
     private readonly audit: AuditService,
   ) {
-    this.hmacKey = process.env.DELETION_HMAC_KEY ?? 'dev-insecure-deletion-key-change-in-prod';
-    if (!process.env.DELETION_HMAC_KEY) {
+    const isProd = process.env.NODE_ENV === 'production';
+    const raw = process.env.DELETION_HMAC_KEY;
+    if (!raw || raw.trim().length < 32) {
+      if (isProd) {
+        throw new Error('DELETION_HMAC_KEY ausente ou inválida (mínimo 32 caracteres) em produção.');
+      }
       // eslint-disable-next-line no-console
-      console.warn('DELETION_HMAC_KEY não definido; usando chave de desenvolvimento (insegura).');
+      console.warn('DELETION_HMAC_KEY ausente/inválida; usando chave de desenvolvimento (insegura, apenas dev).');
+      this.hmacKey = 'dev-insecure-deletion-key-change-in-prod-0000000000000000';
+    } else {
+      this.hmacKey = raw.trim();
+    }
+    // Rotação: versões anteriores podem ser fornecidas via DELETION_HMAC_KEY_<VERSION>.
+    this.keyRing.set(this.keyVersion, this.hmacKey);
+    for (const [k, v] of Object.entries(process.env)) {
+      if (k.startsWith('DELETION_HMAC_KEY_') && v && v.trim().length >= 32) {
+        const ver = k.replace('DELETION_HMAC_KEY_', '').toLowerCase().replace(/_/g, '-');
+        this.keyRing.set(`hmac-sha256-${ver}`, v.trim());
+      }
     }
   }
 
-  private hmacSubject(subjectType: string, subjectId: string): string {
-    return createHmac('sha256', this.hmacKey).update(`${subjectType}:${subjectId}`).digest('hex');
+  private hmacSubject(subjectType: string, subjectId: string, keyVersion: string = this.keyVersion): string {
+    const key = this.keyRing.get(keyVersion) ?? this.hmacKey;
+    return createHmac('sha256', key).update(`${subjectType}:${subjectId}`).digest('hex');
+  }
+
+  keyForVersion(version: string): string | null {
+    return this.keyRing.get(version) ?? null;
   }
 
   private async isGlobalAdmin(userId: string): Promise<boolean> {
@@ -46,13 +67,33 @@ export class DeletionService {
         }
       }
     }
-    // subject-level for org memory
+    // subject-level validations
     if (subjectType === 'org_memory') {
       const mem = await this.prisma.organizationMemory.findUnique({ where: { id: subjectId } });
       if (!mem) throw new NotFoundException('Memória não encontrada.');
       if (orgId && mem.orgId !== orgId) throw new ForbiddenException('Escopo inválido.');
-      if (!orgId && mem.orgId) {
-        // org inferred
+    }
+    if (subjectType === 'conversation') {
+      const conv = await this.prisma.conversation.findUnique({ where: { id: subjectId } });
+      if (!conv) throw new NotFoundException('Conversa não encontrada.');
+      if (conv.userId !== userId && !(await this.isGlobalAdmin(userId))) {
+        // allow org admin if conv.orgId
+        if (conv.orgId) {
+          await this.orgs.assertMembership(userId, conv.orgId, 'ADMIN');
+        } else {
+          throw new ForbiddenException('Acesso negado.');
+        }
+      }
+    }
+    if (subjectType === 'document') {
+      const doc = await this.prisma.document.findUnique({ where: { id: subjectId } });
+      if (!doc) throw new NotFoundException('Documento não encontrado.');
+      if (doc.orgId) {
+        if (!(await this.isGlobalAdmin(userId))) {
+          await this.orgs.assertMembership(userId, doc.orgId, 'ADMIN');
+        }
+      } else {
+        if (!(await this.isGlobalAdmin(userId))) throw new ForbiddenException('Acesso negado.');
       }
     }
   }
@@ -63,18 +104,21 @@ export class DeletionService {
     const subjectHash = this.hmacSubject(subjectType, subjectId);
     return this.prisma.$transaction(async (tx) => {
       const req = await tx.deletionRequest.create({
-        data: { subjectType, subjectHash, requesterUserId: actorUserId, orgId: effectiveOrgId, reason: reason ?? null, status: 'pending' },
+        data: { subjectType, subjectHash, requesterUserId: actorUserId, orgId: effectiveOrgId, reason: reason ?? null, status: 'processing' },
       });
+      await this.audit.log({ orgId: effectiveOrgId, action: 'deletion.request', resourceType: subjectType, resourceId: subjectId, actorUserId, actorType: 'user', metadata: { deletionRequestId: req.id } }, tx);
+      // process immediately; if purge fails, transaction rolls back (no tombstone, no completed)
+      await this.purge(tx, subjectType, subjectId);
       await tx.deletionTombstone.create({
         data: { deletionRequestId: req.id, subjectType, subjectHash, keyVersion: this.keyVersion },
       });
-      await this.audit.log({ orgId: effectiveOrgId, action: 'deletion.request', resourceType: subjectType, resourceId: subjectId, actorUserId, actorType: 'user', metadata: { deletionRequestId: req.id } }, tx);
-      // process immediately
-      await this.purge(tx, subjectType, subjectId);
       await tx.deletionRequest.update({ where: { id: req.id }, data: { status: 'completed', completedAt: new Date() } });
       const final = await tx.deletionRequest.findUnique({ where: { id: req.id } });
       await this.audit.log({ orgId: effectiveOrgId, action: 'deletion.complete', resourceType: subjectType, resourceId: subjectId, actorUserId, actorType: 'user', metadata: { deletionRequestId: req.id } }, tx);
       return final!;
+    }).catch(async (e) => {
+      // best-effort mark failed if request persisted (it won't due to rollback)
+      throw e;
     });
   }
 
