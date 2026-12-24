@@ -2,7 +2,7 @@
 
 - **Data:** 2026-12-24
 - **Branch:** `audit/tributai`
-- **HEAD:** `ce0c048` (verificar com `git rev-parse HEAD`)
+- **HEAD:** (atualizado após correções de segurança — verificar com `git rev-parse HEAD`)
 - **`main` de referência:** `51937986bb03b799473b274d57a99ce3a0878182` (inalterada)
 - **Escopo implementado nesta etapa:** núcleo de memória, isolamento, auditoria, exclusão, LLM, governança, frontend de memória, testes de fumaça.
 
@@ -56,9 +56,30 @@ Validado via SQL bruto (trigger levanta erro "AuditEvent is append-only").
 
 - `npm run build` (backend): OK (com `NODE_OPTIONS=--max-old-space-size=4096`).
 - `npm run build` (frontend): OK (13 rotas).
-- `npm test` (backend smoke): 2/2 pass.
-- Smoke manual via curl: login, troca de senha, aceite de termos, criação/listagem de memória pessoal e organizacional, criação de organização/membership, auditoria, triggers append-only/exactly_one. Todos OK.
-- `prisma migrate deploy`: OK (8 migrações).
+- `npm test` (backend): 6/6 pass (smoke + integridade de triggers).
+- `prisma migrate deploy`: OK em banco novo e banco com dados anteriores (9 migrações).
+- `prisma generate`: OK.
+
+## 7.1 Correções de segurança aplicadas
+
+- Identidade exclusivamente de `req.user.id`; controllers não aceitam `userId` do body.
+- Autorização efetiva em organizações, memória, governança, auditoria, exclusão.
+- Governança: aprovação/publicação/rejeição por ator autorizado, revisão independente (autor não aprova), versionamento incremental por transição, transações.
+- Auditoria: criação atômica de AuditEvent + AuditActorLink; consultas isoladas por org/permissão.
+- Exclusão: processamento imediato (memórias, versões, embeddings, fontes, conversas, documentos); tombstones; HMAC com chave externa (`DELETION_HMAC_KEY`) e versionamento de chave; não marca concluída sem processamento.
+- Integridade: trigger adicional `MemorySource.memoryId = COALESCE(...)`; transações em criação/atualização.
+- RAG: isolamento por org (global + orgs do usuário); busca filtra antes de pontuar; `orgId` propagado a partir da sessão.
+- Ollama/LLM: timeout e limpeza de timers em generate/embed; limites em embeddings; fila/concorrência; logs sem conteúdo sensível.
+
+## 8. Riscos remanescentes
+
+- Reprocessamento de exclusão falha não é automatizado (identificador não armazenado por desenho de privacidade); nova solicitação necessária.
+- Isolamento de documentos por usuário depende de membership; documentos globais visíveis a todos os autenticados.
+- Backups e prevenção de reintrodução de dados excluídos: tombstones registrados; restauração de backup pode reintroduzir dados (mitigação operacional/documental).
+- Testes de integração de autorização via HTTP não automatizados.
+- Benchmarks de Ollama/RAG não executados.
+- Privacy Guard não revalidado nesta etapa.
+- Operação/monitoramento avançado pendente.
 
 ## 8. Riscos remanescentes
 

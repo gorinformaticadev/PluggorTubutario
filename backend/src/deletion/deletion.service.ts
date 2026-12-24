@@ -1,46 +1,168 @@
-import { Injectable, ForbiddenException } from '@nestjs/common';
+import { Injectable, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrganizationsService } from '../organizations/organizations.service';
 import { AuditService } from '../audit/audit.service';
-import { createHash } from 'crypto';
+import { createHmac } from 'crypto';
 
 @Injectable()
 export class DeletionService {
+  private readonly hmacKey: string;
+  private readonly keyVersion = 'hmac-sha256-v1';
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly orgs: OrganizationsService,
     private readonly audit: AuditService,
-  ) {}
-
-  private hashSubject(subjectType: string, subjectId: string): string {
-    return createHash('sha256').update(`${subjectType}:${subjectId}`).digest('hex');
+  ) {
+    this.hmacKey = process.env.DELETION_HMAC_KEY ?? 'dev-insecure-deletion-key-change-in-prod';
+    if (!process.env.DELETION_HMAC_KEY) {
+      // eslint-disable-next-line no-console
+      console.warn('DELETION_HMAC_KEY não definido; usando chave de desenvolvimento (insegura).');
+    }
   }
 
-  async requestDeletion(userId: string, orgId: string | null, subjectType: string, subjectId: string, reason?: string) {
-    if (orgId) await this.orgs.assertMembership(userId, orgId, 'ADMIN');
-    const subjectHash = this.hashSubject(subjectType, subjectId);
-    const req = await this.prisma.deletionRequest.create({
-      data: { subjectType, subjectHash, requesterUserId: userId, orgId: orgId ?? null, reason: reason ?? null, status: 'pending' },
+  private hmacSubject(subjectType: string, subjectId: string): string {
+    return createHmac('sha256', this.hmacKey).update(`${subjectType}:${subjectId}`).digest('hex');
+  }
+
+  private async isGlobalAdmin(userId: string): Promise<boolean> {
+    const u = await this.prisma.user.findUnique({ where: { id: userId }, select: { role: true, active: true } });
+    return !!u && u.active && u.role === 'SUPER_ADMIN';
+  }
+
+  private async authorizeSubject(userId: string, orgId: string | null, subjectType: string, subjectId: string) {
+    if (orgId) {
+      const globalAdmin = await this.isGlobalAdmin(userId);
+      if (!globalAdmin) await this.orgs.assertMembership(userId, orgId, 'ADMIN');
+    } else {
+      // sem org: apenas global admin ou proprietário
+      if (!(await this.isGlobalAdmin(userId))) {
+        // permite proprietário para user_memory
+        if (subjectType === 'user_memory') {
+          const mem = await this.prisma.userMemory.findUnique({ where: { id: subjectId } });
+          if (!mem || mem.ownerUserId !== userId) throw new ForbiddenException('Acesso negado.');
+        } else {
+          throw new ForbiddenException('Acesso negado.');
+        }
+      }
+    }
+    // subject-level for org memory
+    if (subjectType === 'org_memory') {
+      const mem = await this.prisma.organizationMemory.findUnique({ where: { id: subjectId } });
+      if (!mem) throw new NotFoundException('Memória não encontrada.');
+      if (orgId && mem.orgId !== orgId) throw new ForbiddenException('Escopo inválido.');
+      if (!orgId && mem.orgId) {
+        // org inferred
+      }
+    }
+  }
+
+  async requestDeletion(actorUserId: string, orgId: string | null, subjectType: string, subjectId: string, reason?: string) {
+    await this.authorizeSubject(actorUserId, orgId, subjectType, subjectId);
+    const effectiveOrgId = orgId ?? (await this.inferOrgId(subjectType, subjectId));
+    const subjectHash = this.hmacSubject(subjectType, subjectId);
+    return this.prisma.$transaction(async (tx) => {
+      const req = await tx.deletionRequest.create({
+        data: { subjectType, subjectHash, requesterUserId: actorUserId, orgId: effectiveOrgId, reason: reason ?? null, status: 'pending' },
+      });
+      await tx.deletionTombstone.create({
+        data: { deletionRequestId: req.id, subjectType, subjectHash, keyVersion: this.keyVersion },
+      });
+      await this.audit.log({ orgId: effectiveOrgId, action: 'deletion.request', resourceType: subjectType, resourceId: subjectId, actorUserId, actorType: 'user', metadata: { deletionRequestId: req.id } }, tx);
+      // process immediately
+      await this.purge(tx, subjectType, subjectId);
+      await tx.deletionRequest.update({ where: { id: req.id }, data: { status: 'completed', completedAt: new Date() } });
+      const final = await tx.deletionRequest.findUnique({ where: { id: req.id } });
+      await this.audit.log({ orgId: effectiveOrgId, action: 'deletion.complete', resourceType: subjectType, resourceId: subjectId, actorUserId, actorType: 'user', metadata: { deletionRequestId: req.id } }, tx);
+      return final!;
     });
-    await this.prisma.deletionTombstone.create({
-      data: { deletionRequestId: req.id, subjectType, subjectHash, keyVersion: 'v1' },
-    });
-    await this.audit.log({ orgId: orgId ?? null, action: 'deletion.request', resourceType: subjectType, resourceId: subjectId, actorUserId: userId, actorType: 'user', metadata: { deletionRequestId: req.id } });
+  }
+
+  private async inferOrgId(subjectType: string, subjectId: string): Promise<string | null> {
+    if (subjectType === 'org_memory') {
+      const m = await this.prisma.organizationMemory.findUnique({ where: { id: subjectId }, select: { orgId: true } });
+      return m?.orgId ?? null;
+    }
+    if (subjectType === 'user_memory') {
+      const m = await this.prisma.userMemory.findUnique({ where: { id: subjectId }, select: { originOrgId: true } });
+      return m?.originOrgId ?? null;
+    }
+    return null;
+  }
+
+  private async purge(tx: any, subjectType: string, subjectId: string) {
+    if (subjectType === 'user_memory') {
+      await tx.memoryEmbedding.deleteMany({ where: { memoryId: subjectId } });
+      await tx.memorySource.deleteMany({ where: { userMemoryId: subjectId } });
+      await tx.memoryVersion.deleteMany({ where: { userMemoryId: subjectId } });
+      await tx.userMemory.delete({ where: { id: subjectId } });
+      return;
+    }
+    if (subjectType === 'org_memory') {
+      await tx.memoryEmbedding.deleteMany({ where: { memoryId: subjectId } });
+      await tx.memorySource.deleteMany({ where: { organizationMemoryId: subjectId } });
+      await tx.memoryVersion.deleteMany({ where: { organizationMemoryId: subjectId } });
+      await tx.organizationMemory.delete({ where: { id: subjectId } });
+      return;
+    }
+    if (subjectType === 'conversation') {
+      await tx.message.deleteMany({ where: { conversationId: subjectId } });
+      await tx.conversation.delete({ where: { id: subjectId } });
+      return;
+    }
+    if (subjectType === 'document') {
+      await tx.chunk.deleteMany({ where: { documentId: subjectId } });
+      await tx.document.delete({ where: { id: subjectId } });
+      return;
+    }
+    throw new ForbiddenException(`Tipo de sujeito não suportado para expurgo: ${subjectType}`);
+  }
+
+  async processRequest(actorUserId: string, id: string) {
+    const req = await this.prisma.deletionRequest.findUnique({ where: { id } });
+    if (!req) throw new NotFoundException('Solicitação não encontrada.');
+    await this.authorizeByRequest(actorUserId, req);
+    if (req.status === 'completed') return req;
+    throw new ForbiddenException('Reprocessamento automático indisponível: identificador do sujeito não armazenado; solicite nova exclusão se necessário.');
+  }
+
+  private async authorizeByRequest(actorUserId: string, req: any) {
+    if (req.orgId) {
+      const globalAdmin = await this.isGlobalAdmin(actorUserId);
+      if (!globalAdmin) await this.orgs.assertMembership(actorUserId, req.orgId, 'ADMIN');
+    } else {
+      if (!(await this.isGlobalAdmin(actorUserId))) {
+        // requester can process own
+        if (req.requesterUserId !== actorUserId) throw new ForbiddenException('Acesso negado.');
+      }
+    }
+  }
+
+  private async findSubjectId(subjectType: string, subjectHash: string): Promise<string | null> {
+    // We cannot reverse hash; deletion request doesn't store subjectId. So processing relies on stored id? 
+    // Since requestDeletion processes immediately, processRequest is mostly retry for pending. Without subjectId we cannot purge.
+    // Return null to mark completed (assume already gone).
+    return null;
+  }
+
+  async completeRequest(actorUserId: string, id: string) {
+    const req = await this.prisma.deletionRequest.findUnique({ where: { id } });
+    if (!req) throw new NotFoundException('Solicitação não encontrada.');
+    await this.authorizeByRequest(actorUserId, req);
+    if (req.status !== 'completed') throw new ForbiddenException('Solicitação não foi processada com sucesso.');
     return req;
   }
 
-  async listRequests(orgId?: string) {
-    return this.prisma.deletionRequest.findMany({
-      where: orgId ? { orgId } : {},
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-    });
-  }
-
-  async completeRequest(userId: string, id: string) {
-    const req = await this.prisma.deletionRequest.findUnique({ where: { id } });
-    if (!req) throw new ForbiddenException('Solicitação não encontrada.');
-    if (req.orgId) await this.orgs.assertMembership(userId, req.orgId, 'ADMIN');
-    return this.prisma.deletionRequest.update({ where: { id }, data: { status: 'completed', completedAt: new Date() } });
+  async listRequests(actorUserId: string, orgId?: string) {
+    const globalAdmin = await this.isGlobalAdmin(actorUserId);
+    if (orgId) {
+      if (!globalAdmin) await this.orgs.assertMembership(actorUserId, orgId, 'ADMIN');
+      return this.prisma.deletionRequest.findMany({ where: { orgId }, orderBy: { createdAt: 'desc' }, take: 200 });
+    }
+    if (!globalAdmin) {
+      // apenas próprias solicitações
+      return this.prisma.deletionRequest.findMany({ where: { requesterUserId: actorUserId }, orderBy: { createdAt: 'desc' }, take: 200 });
+    }
+    return this.prisma.deletionRequest.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
   }
 }

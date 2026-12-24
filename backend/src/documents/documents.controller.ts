@@ -7,6 +7,7 @@ import {
   NotFoundException,
   Param,
   Post,
+  Req,
   Put,
   UseGuards,
 } from '@nestjs/common';
@@ -16,6 +17,7 @@ import { RagService } from '../rag/rag.service';
 import { fetchLinkContent } from '../rag/link-fetcher';
 import { PrismaService } from '../prisma/prisma.service';
 import { PrivacyService } from '../privacy/privacy.service';
+import { OrganizationsService } from '../organizations/organizations.service';
 
 const DOCUMENT_TYPES = ['knowledge', 'update'];
 
@@ -81,11 +83,21 @@ export class DocumentsController {
     private readonly prisma: PrismaService,
     private readonly rag: RagService,
     private readonly privacy: PrivacyService,
+    private readonly orgs: OrganizationsService,
   ) {}
 
   @Get()
-  async list() {
+  async list(@Req() req: any) {
+    const user = req.user;
+    const globalAdmin = user?.role === 'SUPER_ADMIN';
+    let where: any = {};
+    if (!globalAdmin) {
+      const memberships = await this.orgs.listUserOrgs(user.id);
+      const orgIds = memberships.map((m: any) => m.orgId);
+      where = { OR: [{ orgId: null }, { orgId: { in: orgIds } }] };
+    }
     const docs = await this.prisma.document.findMany({
+      where,
       orderBy: { createdAt: 'desc' },
       select: {
         id: true,
@@ -99,19 +111,27 @@ export class DocumentsController {
         syncError: true,
         createdAt: true,
         updatedAt: true,
+        orgId: true,
       },
     });
     return { documents: docs };
   }
 
   @Get(':id')
-  async get(@Param('id') id: string) {
+  async get(@Param('id') id: string, @Req() req: any) {
     const doc = await this.prisma.document.findUnique({
       where: { id },
       include: { chunks: { select: { id: true, position: true, content: true } } },
     });
     if (!doc) {
       throw new NotFoundException('Documento não encontrado.');
+    }
+    const user = req.user;
+    if (user?.role !== 'SUPER_ADMIN' && doc.orgId) {
+      const memberships = await this.orgs.listUserOrgs(user.id);
+      if (!memberships.some((m: any) => m.orgId === doc.orgId)) {
+        throw new NotFoundException('Documento não encontrado.');
+      }
     }
     return { document: doc };
   }

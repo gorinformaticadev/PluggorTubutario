@@ -144,12 +144,16 @@ export class RagService {
     if (!model) {
       return null;
     }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
     try {
       const res = await fetch(`${this.ollamaUrl()}/api/embed`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model, input: text.slice(0, 4000) }),
+        signal: controller.signal,
       });
+      clearTimeout(timer);
       if (!res.ok) {
         if (!this.embeddingWarned) {
           this.embeddingWarned = true;
@@ -163,11 +167,14 @@ export class RagService {
       }
       return Array.isArray(data.embedding) ? data.embedding : null;
     } catch (err) {
+      clearTimeout(timer);
       if (!this.embeddingWarned) {
         this.embeddingWarned = true;
-        this.logger.warn(`Erro ao gerar embedding: ${(err as Error).message}. Usando busca lexical.`);
+        this.logger.warn(`Erro ao gerar embedding. Usando busca lexical.`);
       }
       return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -379,6 +386,7 @@ export class RagService {
     source?: string,
     type?: string,
     meta?: IngestMeta,
+    orgId?: string | null,
   ): Promise<{ id: string; chunkCount: number }> {
     const doc = await this.prisma.document.create({
       data: {
@@ -390,6 +398,7 @@ export class RagService {
         status: 'processing',
         fetchedPages: meta?.fetchedPages ?? 0,
         lastSyncedAt: meta?.lastSyncedAt ?? null,
+        orgId: orgId ?? null,
       },
     });
 
@@ -414,6 +423,7 @@ export class RagService {
       notes?: string | null;
       fetchedPages?: number;
       lastSyncedAt?: Date | null;
+      orgId?: string | null;
     },
   ): Promise<{ id: string; chunkCount: number } | null> {
     const existing = await this.prisma.document.findUnique({ where: { id } });
@@ -424,6 +434,7 @@ export class RagService {
     const content = data.content ?? existing.content;
     const source = data.source === undefined ? existing.source : data.source;
     const type = data.type ?? existing.type;
+    const orgId = data.orgId === undefined ? existing.orgId : data.orgId;
 
     await this.prisma.document.update({
       where: { id },
@@ -432,6 +443,7 @@ export class RagService {
         source,
         content,
         type,
+        orgId,
         notes: data.notes === undefined ? existing.notes : data.notes,
         fetchedPages: data.fetchedPages ?? existing.fetchedPages,
         lastSyncedAt: data.lastSyncedAt === undefined ? existing.lastSyncedAt : data.lastSyncedAt,
@@ -453,7 +465,12 @@ export class RagService {
   }
 
   /** Busca os trechos mais relevantes para uma pergunta (BM25 lexical + embeddings opcionais). */
-  async search(query: string, topK: number = TOP_K, history: ChatTurn[] = []): Promise<SearchResult[]> {
+  async search(
+    query: string,
+    topK: number = TOP_K,
+    history: ChatTurn[] = [],
+    scope?: { userId?: string; orgIds?: string[]; orgId?: string },
+  ): Promise<SearchResult[]> {
     // Mantem contexto de sequencia: se a pergunta atual for curta ou de follow-up,
     // combina com a ultima pergunta do usuario para melhorar a recuperacao.
     let effectiveQuery = query;
@@ -477,9 +494,18 @@ export class RagService {
       return [];
     }
 
+    const docFilter: any = { status: 'ready' };
+    if (scope?.orgId) {
+      docFilter.orgId = scope.orgId;
+    } else if (scope?.orgIds && scope.orgIds.length > 0) {
+      docFilter.OR = [{ orgId: null }, { orgId: { in: scope.orgIds } }];
+    } else {
+      // Sem escopo explícito: apenas documentos globais (sem orgId).
+      docFilter.orgId = null;
+    }
     const allChunks = await this.prisma.chunk.findMany({
-      where: { document: { status: 'ready' } },
-      include: { document: { select: { title: true, source: true, type: true } } },
+      where: { document: docFilter },
+      include: { document: { select: { title: true, source: true, type: true, orgId: true } } },
     });
     if (allChunks.length === 0) {
       return [];

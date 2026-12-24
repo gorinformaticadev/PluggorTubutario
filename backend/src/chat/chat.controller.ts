@@ -14,6 +14,7 @@ import { AuthGuard } from '../auth/auth.guard';
 import type { RequestLike } from '../auth/auth.types';
 import { ChatTurn, RagService } from '../rag/rag.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { OrganizationsService } from '../organizations/organizations.service';
 
 const NO_CONTEXT_REPLY =
   'Não encontrei informações sobre isso na base de conhecimento cadastrada. ' +
@@ -29,6 +30,11 @@ class ChatDto {
   @IsString()
   @MaxLength(100)
   conversationId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  orgId?: string;
 }
 
 @Controller('chat')
@@ -37,6 +43,7 @@ export class ChatController {
   constructor(
     private readonly rag: RagService,
     private readonly prisma: PrismaService,
+    private readonly orgs: OrganizationsService,
   ) {}
 
   @Post()
@@ -44,6 +51,17 @@ export class ChatController {
     const userId = String(req.user?.id ?? '');
     if (!userId) {
       throw new UnauthorizedException('Não autenticado.');
+    }
+
+    // Autorização de escopo organizacional a partir da sessão.
+    let orgId: string | null = dto.orgId ?? null;
+    let orgIds: string[] = [];
+    if (orgId) {
+      await this.orgs.assertMembership(userId, orgId, 'USER');
+      orgIds = [orgId];
+    } else {
+      const memberships = await this.orgs.listUserOrgs(userId);
+      orgIds = memberships.map((m: any) => m.orgId);
     }
 
     let conversationId: string | undefined;
@@ -55,6 +73,10 @@ export class ChatController {
         });
         if (existing) {
           conversationId = existing.id;
+          if (existing.orgId && existing.orgId !== orgId) {
+            // mantém escopo da conversa existente
+            orgId = existing.orgId;
+          }
           const previous = await this.prisma.message.findMany({
             where: { conversationId: existing.id },
             orderBy: { createdAt: 'desc' },
@@ -70,7 +92,7 @@ export class ChatController {
       }
       if (!conversationId) {
         const conv = await this.prisma.conversation.create({
-          data: { userId, title: dto.message.slice(0, 60) },
+          data: { userId, title: dto.message.slice(0, 60), orgId: orgId ?? undefined },
         });
         conversationId = conv.id;
       }
@@ -82,7 +104,7 @@ export class ChatController {
       conversationId = dto.conversationId;
     }
 
-    const context = await this.rag.search(dto.message, 2, history);
+    const context = await this.rag.search(dto.message, 2, history, { orgIds });
     const reply = context.length === 0
       ? NO_CONTEXT_REPLY
       : await this.rag.generate(dto.message, context, history);

@@ -1,33 +1,63 @@
 import { Injectable, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
 
 export type OrgRole = 'SUPER_ADMIN' | 'ADMIN' | 'USER';
 
 @Injectable()
 export class OrganizationsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly audit: AuditService) {}
 
-  async createOrganization(name: string, slug: string) {
-    return this.prisma.organization.create({ data: { name, slug } });
+  private async getUserRole(userId: string): Promise<string> {
+    const u = await this.prisma.user.findUnique({ where: { id: userId }, select: { role: true, active: true } });
+    if (!u || !u.active) throw new ForbiddenException('Usuário inválido.');
+    return u.role;
+  }
+
+  private isGlobalAdmin(role: string): boolean {
+    return role === 'SUPER_ADMIN';
+  }
+
+  async createOrganization(actorUserId: string, name: string, slug: string) {
+    const role = await this.getUserRole(actorUserId);
+    if (!this.isGlobalAdmin(role)) throw new ForbiddenException('Apenas administrador global pode criar organizações.');
+    const org = await this.prisma.organization.create({ data: { name, slug } });
+    await this.audit.log({ orgId: org.id, action: 'organization.create', resourceType: 'Organization', resourceId: org.id, actorUserId, actorType: 'admin' });
+    return org;
   }
 
   async listOrganizations() {
     return this.prisma.organization.findMany({ orderBy: { createdAt: 'asc' } });
   }
 
-  async getOrganization(orgId: string) {
+  async getOrganization(actorUserId: string, orgId: string) {
+    const role = await this.getUserRole(actorUserId);
+    if (!this.isGlobalAdmin(role)) {
+      await this.assertMembership(actorUserId, orgId, 'USER');
+    }
     const org = await this.prisma.organization.findUnique({ where: { id: orgId } });
     if (!org) throw new NotFoundException('Organização não encontrada.');
     return org;
   }
 
-  async addMembership(userId: string, orgId: string, role: OrgRole = 'USER') {
-    await this.getOrganization(orgId);
-    return this.prisma.membership.upsert({
-      where: { userId_orgId: { userId, orgId } },
-      create: { userId, orgId, role, active: true },
+  async addMembership(actorUserId: string, targetUserId: string, orgId: string, role: OrgRole = 'USER') {
+    const actorRole = await this.getUserRole(actorUserId);
+    const globalAdmin = this.isGlobalAdmin(actorRole);
+    if (!globalAdmin) {
+      await this.assertMembership(actorUserId, orgId, 'ADMIN');
+      if (role !== 'USER') throw new ForbiddenException('Administrador da organização só pode adicionar usuários com perfil USER.');
+    }
+    await this.getOrganization(actorUserId, orgId);
+    // impedir que usuário não existente
+    const target = await this.prisma.user.findUnique({ where: { id: targetUserId } });
+    if (!target || !target.active) throw new ForbiddenException('Usuário alvo inválido.');
+    const result = await this.prisma.membership.upsert({
+      where: { userId_orgId: { userId: targetUserId, orgId } },
+      create: { userId: targetUserId, orgId, role, active: true },
       update: { role, active: true },
     });
+    await this.audit.log({ orgId, action: 'membership.add', resourceType: 'Membership', resourceId: result.id, actorUserId, actorType: globalAdmin ? 'admin' : 'user', metadata: { targetUserId, role } });
+    return result;
   }
 
   async removeMembership(userId: string, orgId: string) {

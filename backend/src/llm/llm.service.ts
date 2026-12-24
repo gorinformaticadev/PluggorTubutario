@@ -12,6 +12,7 @@ export class LlmService {
   private readonly baseUrl: string;
   private readonly defaultModel: string;
   private readonly maxConcurrency: number;
+  private readonly embedTimeoutMs: number;
   private active = 0;
   private queue: Array<() => void> = [];
 
@@ -19,6 +20,7 @@ export class LlmService {
     this.baseUrl = process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
     this.defaultModel = process.env.OLLAMA_MODEL ?? 'qwen2.5:3b';
     this.maxConcurrency = Number.parseInt(process.env.LLM_MAX_CONCURRENCY ?? '2', 10) || 2;
+    this.embedTimeoutMs = Number.parseInt(process.env.LLM_EMBED_TIMEOUT_MS ?? '30000', 10) || 30000;
   }
 
   private async acquire(): Promise<void> {
@@ -43,9 +45,9 @@ export class LlmService {
     let lastError: any;
     for (let attempt = 0; attempt <= retries; attempt++) {
       await this.acquire();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
         const res = await fetch(`${this.baseUrl}/api/generate`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -59,13 +61,14 @@ export class LlmService {
         return json.response;
       } catch (err) {
         lastError = err;
-        this.logger.warn(`Tentativa ${attempt + 1} falhou: ${err instanceof Error ? err.message : String(err)}`);
+        this.logger.warn(`Tentativa ${attempt + 1} falhou: ${err instanceof Error ? err.message : 'erro'}`);
       } finally {
+        clearTimeout(timer);
         this.release();
       }
       if (attempt < retries) await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
     }
-    throw new Error(`Ollama indisponível: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
+    throw new Error(`Ollama indisponível: ${lastError instanceof Error ? lastError.message : 'erro'}`);
   }
 
   async isAvailable(): Promise<boolean> {
@@ -80,17 +83,23 @@ export class LlmService {
   async embed(text: string, model?: string): Promise<number[] | null> {
     const m = model ?? process.env.OLLAMA_EMBED_MODEL;
     if (!m) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.embedTimeoutMs);
     try {
       const res = await fetch(`${this.baseUrl}/api/embeddings`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: m, prompt: text }),
+        body: JSON.stringify({ model: m, prompt: text.slice(0, 4000) }),
+        signal: controller.signal,
       });
+      clearTimeout(timer);
       if (!res.ok) return null;
       const json: any = await res.json();
       return Array.isArray(json?.embedding) ? json.embedding : null;
     } catch {
       return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 }
