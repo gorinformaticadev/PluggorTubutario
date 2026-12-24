@@ -64,8 +64,13 @@ export class GovernanceService {
     if (k.orgId) await this.orgs.assertMembership(userId, k.orgId, 'USER');
     if (k.status !== 'draft' && k.status !== 'rejected') throw new ForbiddenException('Estado inválido para submissão.');
     return this.prisma.$transaction(async (tx) => {
-      const nextVersion = k.version + 1;
-      const updated = await tx.sharedKnowledge.update({ where: { id }, data: { status: 'pending_review', version: nextVersion } });
+      const res = await tx.sharedKnowledge.updateMany({
+        where: { id, status: { in: ['draft', 'rejected'] }, version: k.version },
+        data: { status: 'pending_review', version: k.version + 1 },
+      });
+      if (res.count !== 1) throw new ForbiddenException('Transição inválida ou concorrência detectada.');
+      const updated = await tx.sharedKnowledge.findUnique({ where: { id } });
+      const nextVersion = updated?.version ?? k.version + 1;
       await tx.knowledgeVersion.create({
         data: { knowledgeId: id, version: nextVersion, content: k.content, changeType: 'submit', actorUserId: userId },
       });
@@ -74,18 +79,21 @@ export class GovernanceService {
     });
   }
 
-  async approve(userId: string, orgId: string | null, id: string) {
+  async approve(userId: string, id: string) {
     const k = await this.get(id, userId);
-    if (orgId && k.orgId !== orgId) throw new ForbiddenException('Escopo inválido.');
     if (k.status !== 'pending_review') throw new ForbiddenException('Apenas conhecimento pendente pode ser aprovado.');
     if (k.createdByUserId === userId) throw new ForbiddenException('O autor não pode aprovar seu próprio conteúdo (revisão independente).');
-    await this.assertCanManageOrg(userId, k.orgId ?? orgId);
+    await this.assertCanManageOrg(userId, k.orgId);
+    // revalidate membership inside transaction scope
+    if (k.orgId) await this.orgs.assertMembership(userId, k.orgId, 'ADMIN');
     return this.prisma.$transaction(async (tx) => {
-      const nextVersion = k.version + 1;
-      const updated = await tx.sharedKnowledge.update({
-        where: { id },
-        data: { status: 'approved', approvedByUserId: userId, approvedAt: new Date(), version: nextVersion },
+      const res = await tx.sharedKnowledge.updateMany({
+        where: { id, status: 'pending_review', version: k.version },
+        data: { status: 'approved', approvedByUserId: userId, approvedAt: new Date(), version: k.version + 1 },
       });
+      if (res.count !== 1) throw new ForbiddenException('Transição inválida ou concorrência detectada.');
+      const updated = await tx.sharedKnowledge.findUnique({ where: { id } });
+      const nextVersion = (updated?.version ?? k.version + 1);
       await tx.knowledgeVersion.create({
         data: { knowledgeId: id, version: nextVersion, content: k.content, changeType: 'approve', actorUserId: userId },
       });
@@ -98,12 +106,15 @@ export class GovernanceService {
     const k = await this.get(id, userId);
     if (k.status !== 'approved') throw new ForbiddenException('Apenas conhecimento aprovado pode ser publicado.');
     await this.assertCanManageOrg(userId, k.orgId);
+    if (k.orgId) await this.orgs.assertMembership(userId, k.orgId, 'ADMIN');
     return this.prisma.$transaction(async (tx) => {
-      const nextVersion = k.version + 1;
-      const updated = await tx.sharedKnowledge.update({
-        where: { id },
-        data: { status: 'published', publishedAt: new Date(), version: nextVersion },
+      const res = await tx.sharedKnowledge.updateMany({
+        where: { id, status: 'approved', version: k.version },
+        data: { status: 'published', publishedAt: new Date(), version: k.version + 1 },
       });
+      if (res.count !== 1) throw new ForbiddenException('Transição inválida ou concorrência detectada.');
+      const updated = await tx.sharedKnowledge.findUnique({ where: { id } });
+      const nextVersion = updated?.version ?? k.version + 1;
       await tx.knowledgeVersion.create({
         data: { knowledgeId: id, version: nextVersion, content: k.content, changeType: 'publish', actorUserId: userId },
       });
@@ -116,12 +127,15 @@ export class GovernanceService {
     const k = await this.get(id, userId);
     if (k.status !== 'pending_review') throw new ForbiddenException('Apenas conhecimento pendente pode ser rejeitado.');
     await this.assertCanManageOrg(userId, k.orgId);
+    if (k.orgId) await this.orgs.assertMembership(userId, k.orgId, 'ADMIN');
     return this.prisma.$transaction(async (tx) => {
-      const nextVersion = k.version + 1;
-      const updated = await tx.sharedKnowledge.update({
-        where: { id },
-        data: { status: 'rejected', version: nextVersion },
+      const res = await tx.sharedKnowledge.updateMany({
+        where: { id, status: 'pending_review', version: k.version },
+        data: { status: 'rejected', version: k.version + 1 },
       });
+      if (res.count !== 1) throw new ForbiddenException('Transição inválida ou concorrência detectada.');
+      const updated = await tx.sharedKnowledge.findUnique({ where: { id } });
+      const nextVersion = updated?.version ?? k.version + 1;
       await tx.knowledgeVersion.create({
         data: { knowledgeId: id, version: nextVersion, content: k.content, changeType: 'reject', changeReason: reason, actorUserId: userId },
       });
@@ -169,22 +183,30 @@ export class GovernanceService {
   async remove(userId: string, id: string) {
     const k = await this.get(id, userId);
     const isAuthor = k.createdByUserId === userId;
+    const globalAdmin = await this.isGlobalAdmin(userId);
     const canAuthorRemove = isAuthor && ['draft', 'rejected'].includes(k.status);
     if (!canAuthorRemove) {
       await this.assertCanManageOrg(userId, k.orgId);
+      if (k.orgId) await this.orgs.assertMembership(userId, k.orgId, 'ADMIN');
     }
-    // publicado: somente admin
-    if (k.status === 'published' && isAuthor && !(await this.isGlobalAdmin(userId))) {
-      // admin check already done above for non-author; author of published requires admin
-      try { await this.assertCanManageOrg(userId, k.orgId); } catch { throw new ForbiddenException('Conteúdo publicado não pode ser removido pelo autor.'); }
+    // publicado: somente admin (autor não remove publicado)
+    if (k.status === 'published' && isAuthor && !globalAdmin) {
+      throw new ForbiddenException('Conteúdo publicado não pode ser removido pelo autor.');
+    }
+    if (k.status === 'published' && !globalAdmin && k.orgId) {
+      await this.orgs.assertMembership(userId, k.orgId, 'ADMIN');
     }
     return this.prisma.$transaction(async (tx) => {
+      const res = await tx.sharedKnowledge.updateMany({
+        where: { id, version: k.version },
+        data: { deletedAt: new Date(), status: 'archived', version: k.version + 1 },
+      });
+      if (res.count !== 1) throw new ForbiddenException('Transição inválida ou concorrência detectada.');
       const nextVersion = k.version + 1;
-      await tx.sharedKnowledge.update({ where: { id }, data: { deletedAt: new Date(), status: 'archived', version: nextVersion } });
       await tx.knowledgeVersion.create({
         data: { knowledgeId: id, version: nextVersion, content: k.content, changeType: 'archive', actorUserId: userId },
       });
-      await this.audit.log({ orgId: k.orgId, action: 'knowledge.delete', resourceType: 'SharedKnowledge', resourceId: id, actorUserId: userId, actorType: isAuthor ? 'user' : 'admin' }, tx);
+      await this.audit.log({ orgId: k.orgId, action: 'knowledge.delete', resourceType: 'SharedKnowledge', resourceId: id, actorUserId: userId, actorType: isAuthor && !globalAdmin ? 'user' : 'admin' }, tx);
       return { ok: true };
     });
   }

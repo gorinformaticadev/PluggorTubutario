@@ -25,9 +25,12 @@ export class LlmService {
   constructor() {
     this.baseUrl = process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
     this.defaultModel = process.env.OLLAMA_MODEL ?? 'qwen2.5:3b';
-    this.maxConcurrency = Number.parseInt(process.env.LLM_MAX_CONCURRENCY ?? '2', 10) || 2;
-    this.maxQueue = Number.parseInt(process.env.LLM_MAX_QUEUE ?? '10', 10) || 10;
-    this.embedTimeoutMs = Number.parseInt(process.env.LLM_EMBED_TIMEOUT_MS ?? '30000', 10) || 30000;
+    const mc = Number.parseInt(process.env.LLM_MAX_CONCURRENCY ?? '2', 10);
+    this.maxConcurrency = Number.isFinite(mc) && mc >= 1 ? mc : 2;
+    const mq = Number.parseInt(process.env.LLM_MAX_QUEUE ?? '10', 10);
+    this.maxQueue = Number.isFinite(mq) && mq >= 0 ? mq : 10;
+    const et = Number.parseInt(process.env.LLM_EMBED_TIMEOUT_MS ?? '30000', 10);
+    this.embedTimeoutMs = Number.isFinite(et) && et > 0 ? et : 30000;
   }
 
   private async acquire(): Promise<void> {
@@ -41,18 +44,23 @@ export class LlmService {
     await new Promise<void>((resolve, reject) => {
       this.queue.push({ resolve, reject });
     });
-    this.active++;
+    // slot transferred by release(); do not increment here
   }
 
   private release(): void {
-    this.active = Math.max(0, this.active - 1);
     const next = this.queue.shift();
-    if (next) next.resolve();
+    if (next) {
+      // transfer slot directly to next queued item; active unchanged
+      next.resolve();
+    } else {
+      this.active = Math.max(0, this.active - 1);
+    }
   }
 
   async generate(prompt: string, options: LlmGenerateOptions = {}): Promise<string> {
     const model = options.model ?? this.defaultModel;
-    const timeoutMs = options.timeoutMs ?? Number.parseInt(process.env.LLM_TIMEOUT_MS ?? '60000', 10);
+    const envTimeout = Number.parseInt(process.env.LLM_TIMEOUT_MS ?? '60000', 10);
+    const timeoutMs = options.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 60000);
     const retries = options.retries ?? 1;
     let lastError: any;
     for (let attempt = 0; attempt <= retries; attempt++) {
@@ -85,7 +93,8 @@ export class LlmService {
 
   async chat(messages: LlmChatMessage[], options: LlmGenerateOptions = {}): Promise<string> {
     const model = options.model ?? this.defaultModel;
-    const timeoutMs = options.timeoutMs ?? Number.parseInt(process.env.LLM_TIMEOUT_MS ?? '240000', 10);
+    const envTimeout = Number.parseInt(process.env.LLM_TIMEOUT_MS ?? '240000', 10);
+    const timeoutMs = options.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 240000);
     await this.acquire();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);

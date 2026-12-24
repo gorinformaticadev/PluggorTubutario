@@ -344,6 +344,8 @@ model DeletionRequest {
   subjectType          String   // user_memory | org_memory | conversation | document | user | ...
   subjectHash          String
   subjectRef           String?  // identificador criptografado (AES-256-GCM) para reprocessamento
+  subjectRefKeyVersion String?  // versão da chave de criptografia usada em subjectRef
+  subjectHashKeyVersion String? // versão da chave HMAC usada em subjectHash
   requesterUserId      String
   orgId                String?
   status               String   @default("pending") // pending | processing | completed | failed

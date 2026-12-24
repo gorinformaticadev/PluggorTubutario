@@ -19,8 +19,8 @@ export class GovernanceController {
   }
 
   @Post('approve/:id')
-  approve(@Param('id') id: string, @Body() body: any, @Req() req: RequestLike) {
-    return this.gov.approve(req.user!.id, body?.orgId ?? null, id);
+  approve(@Param('id') id: string, @Req() req: RequestLike) {
+    return this.gov.approve(req.user!.id, id);
   }
 
   @Post('publish/:id')

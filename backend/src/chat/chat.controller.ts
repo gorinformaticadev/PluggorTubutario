@@ -106,17 +106,11 @@ export class ChatController {
     });
 
     // 6. Calcular orgIds finais somente depois da resolução.
+    // Política estrita: apenas a organização selecionada (se houver). Sem org selecionada => apenas documentos globais.
     let orgIds: string[] = [];
     if (effectiveOrgId) {
       orgIds = [effectiveOrgId];
-    } else {
-      const memberships = await this.orgs.listUserOrgs(userId);
-      orgIds = memberships.map((m: any) => m.orgId);
     }
-
-    // Se o usuário não informou org e não há conversa, política: todas as orgs do usuário?
-    // Para busca global por padrão, manter somente globais quando não houver org selecionada.
-    // (Documentado: sem org selecionada => apenas documentos globais.)
 
     const context = await this.rag.search(dto.message, 2, history, { orgIds, orgId: effectiveOrgId ?? undefined });
     const reply = context.length === 0

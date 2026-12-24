@@ -6,6 +6,7 @@ import bcrypt from '../node_modules/bcryptjs/index.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createServer } from 'node:net';
 
 const BACKEND = path.resolve('.');
 const TMP_DIR = mkdtempSync(path.join(tmpdir(), 'tributai-http-'));
@@ -40,21 +41,33 @@ async function seed() {
   const org2 = await prisma.organization.create({ data: { name: 'Org2', slug: 'org2' } });
   await prisma.membership.create({ data: { userId: userA.id, orgId: org1.id, role: 'USER', active: true } });
   await prisma.membership.create({ data: { userId: userA.id, orgId: org2.id, role: 'USER', active: true } });
-  await prisma.membership.create({ data: { userId: userB.id, orgId: org2.id, role: 'USER', active: true } });
-  return { admin, userA, userB, org1, org2 };
+  await prisma.membership.create({ data: { userId: userB.id, orgId: org2.id, role: 'ADMIN', active: true } });
+
+  // documents for RAG isolation
+  const globalDoc = await prisma.document.create({ data: { title: 'GlobalDoc', content: 'conteudo global tributario', status: 'ready', orgId: null } });
+  await prisma.chunk.create({ data: { documentId: globalDoc.id, content: 'conteudo global tributario', position: 0 } });
+  const orgADoc = await prisma.document.create({ data: { title: 'OrgADoc', content: 'conteudo exclusivo orgA', status: 'ready', orgId: org1.id } });
+  await prisma.chunk.create({ data: { documentId: orgADoc.id, content: 'conteudo exclusivo orgA', position: 0 } });
+  const orgBDoc = await prisma.document.create({ data: { title: 'OrgBDoc', content: 'conteudo exclusivo orgB', status: 'ready', orgId: org2.id } });
+  await prisma.chunk.create({ data: { documentId: orgBDoc.id, content: 'conteudo exclusivo orgB', position: 0 } });
+
+  return { admin, userA, userB, org1, org2, globalDoc, orgADoc, orgBDoc };
 }
 
 const seeded = await seed();
 
 function findFreePort() {
-  // try sequential ports
-  for (let p = 31000; p < 31100; p++) {
-    return p; // server start will fail if in use; tests handle
-  }
-  return 31000;
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const port = srv.address().port;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+    srv.on('error', reject);
+  });
 }
 
-const PORT = findFreePort();
+const PORT = await findFreePort();
 const server = spawn(process.execPath, ['dist/main.js'], {
   cwd: BACKEND,
   env: {
@@ -65,6 +78,7 @@ const server = spawn(process.execPath, ['dist/main.js'], {
     DATABASE_URL: `file:${DB_PATH}`,
     OLLAMA_URL: 'http://127.0.0.1:11434',
     DELETION_HMAC_KEY: 'a'.repeat(40),
+    DELETION_ENCRYPTION_KEY: 'b'.repeat(40),
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
@@ -140,14 +154,45 @@ test('HTTP: governança criação global por USER negada', async () => {
   assert.equal(r.status, 403);
 });
 
-test('HTTP: exclusão de memória de terceiro é negada', async () => {
+test('HTTP: exclusão de memória de terceiro por ADMIN de org é negada (403)', async () => {
   const { cookie: cA } = await login(USERA_PHONE);
-  const r = await req('POST', '/memory/user', cA, { content: 'memoria A' });
+  const r = await req('POST', '/memory/user', cA, { content: 'memoria A', originOrgId: seeded.org2.id });
   const data = await r.json();
   const memId = data.id;
+  // userB is ADMIN of org2 but cannot delete A's personal memory
   const { cookie: cB } = await login(USERB_PHONE);
-  const del = await req('DELETE', `/memory/user/${memId}`, cB);
-  assert.ok(del.status === 403 || del.status === 404, `expected 403/404 got ${del.status}`);
+  const del2 = await req('POST', '/deletion/request', cB, { subjectType: 'user_memory', subjectId: memId, orgId: seeded.org2.id });
+  assert.equal(del2.status, 403);
+  const mem = await prisma.userMemory.findUnique({ where: { id: memId } });
+  assert.ok(mem, 'memory should still exist');
+});
+
+test('HTTP: RAG isolamento - conversa vinculada orgB ignora orgA no DTO', async () => {
+  const { cookie } = await login(USERA_PHONE);
+  // create conversation linked to org2 via chat? Use prisma directly
+  const conv = await prisma.conversation.create({ data: { userId: seeded.userA.id, orgId: seeded.org2.id, title: 'conv orgB' } });
+  const r = await req('POST', '/chat', cookie, { message: 'conteudo', conversationId: conv.id, orgId: seeded.org1.id });
+  const data = await r.json();
+  const titles = (data.sources || []).map((s) => s.title);
+  assert.ok(titles.includes('OrgBDoc') || titles.includes('GlobalDoc'), 'should include orgB/global');
+  assert.ok(!titles.includes('OrgADoc'), 'should not include orgA');
+});
+
+test('HTTP: RAG isolamento - conversa global somente global', async () => {
+  const { cookie } = await login(USERA_PHONE);
+  const conv = await prisma.conversation.create({ data: { userId: seeded.userA.id, title: 'conv global' } });
+  const r = await req('POST', '/chat', cookie, { message: 'conteudo', conversationId: conv.id });
+  const data = await r.json();
+  const titles = (data.sources || []).map((s) => s.title);
+  assert.ok(!titles.includes('OrgADoc') && !titles.includes('OrgBDoc'), 'global conv should not include org docs');
+});
+
+test('HTTP: RAG isolamento - nova conversa sem orgId somente global', async () => {
+  const { cookie } = await login(USERA_PHONE);
+  const r = await req('POST', '/chat', cookie, { message: 'conteudo' });
+  const data = await r.json();
+  const titles = (data.sources || []).map((s) => s.title);
+  assert.ok(!titles.includes('OrgADoc') && !titles.includes('OrgBDoc'), 'no org should be global only');
 });
 
 test('HTTP: bootstrap em produção sem DELETION_HMAC_KEY falha', async () => {
@@ -163,6 +208,23 @@ test('HTTP: bootstrap em produção sem DELETION_HMAC_KEY falha', async () => {
     failed = true;
     const stderr = String(e.stderr || '');
     assert.ok(stderr.includes('DELETION_HMAC_KEY ausente'), 'mensagem de falha esperada');
+  }
+  assert.ok(failed, 'processo deveria falhar');
+});
+
+test('HTTP: bootstrap em produção sem DELETION_ENCRYPTION_KEY falha', async () => {
+  let failed = false;
+  try {
+    execFileSync(process.execPath, ['dist/main.js'], {
+      cwd: BACKEND,
+      env: { ...process.env, NODE_ENV: 'production', DATABASE_URL: `file:${DB_PATH}`, PORT: '31998', HOST: '127.0.0.1', DELETION_HMAC_KEY: 'a'.repeat(40) },
+      stdio: 'pipe',
+      timeout: 15000,
+    });
+  } catch (e) {
+    failed = true;
+    const stderr = String(e.stderr || '');
+    assert.ok(stderr.includes('DELETION_ENCRYPTION_KEY ausente'), 'mensagem de falha esperada');
   }
   assert.ok(failed, 'processo deveria falhar');
 });
