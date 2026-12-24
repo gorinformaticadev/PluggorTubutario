@@ -340,18 +340,22 @@ model AuditActorLink {
 // ===== EXCLUSÃO =====
 
 model DeletionRequest {
-  id            String   @id @default(cuid())
-  subjectType   String   // user_memory | org_memory | conversation | document | user | ...
-  subjectHash   String
-  requesterUserId String
-  orgId         String?
-  status        String   @default("pending") // pending | processing | completed | failed
-  reason        String?
-  createdAt     DateTime @default(now())
-  completedAt   DateTime?
-  requester     User     @relation(fields: [requesterUserId], references: [id], onDelete: Cascade)
-  org           Organization? @relation(fields: [orgId], references: [id], onDelete: SetNull)
-  tombstones    DeletionTombstone[]
+  id                   String   @id @default(cuid())
+  subjectType          String   // user_memory | org_memory | conversation | document | user | ...
+  subjectHash          String
+  subjectRef           String?  // identificador criptografado (AES-256-GCM) para reprocessamento
+  requesterUserId      String
+  orgId                String?
+  status               String   @default("pending") // pending | processing | completed | failed
+  reason               String?
+  attempts             Int      @default(0)
+  lastError            String?
+  createdAt            DateTime @default(now())
+  processingStartedAt   DateTime?
+  completedAt          DateTime?
+  requester            User     @relation(fields: [requesterUserId], references: [id], onDelete: Cascade)
+  org                  Organization? @relation(fields: [orgId], references: [id], onDelete: SetNull)
+  tombstones           DeletionTombstone[]
 
   @@index([subjectType, subjectHash])
   @@index([orgId])

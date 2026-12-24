@@ -53,63 +53,72 @@ export class ChatController {
       throw new UnauthorizedException('Não autenticado.');
     }
 
-    // Autorização de escopo organizacional a partir da sessão.
-    let orgId: string | null = dto.orgId ?? null;
-    if (orgId) {
-      await this.orgs.assertMembership(userId, orgId, 'USER');
-    }
-    let orgIds: string[] = orgId ? [orgId] : [];
-
+    // 1. Resolver conversa existente, se informada.
     let conversationId: string | undefined;
     const history: ChatTurn[] = [];
-    try {
-      if (dto.conversationId) {
-        const existing = await this.prisma.conversation.findFirst({
-          where: { id: dto.conversationId, userId },
+    let effectiveOrgId: string | null = null;
+
+    if (dto.conversationId) {
+      const existing = await this.prisma.conversation.findFirst({
+        where: { id: dto.conversationId, userId },
+      });
+      if (existing) {
+        // conversa pertence ao usuário (filtro userId acima)
+        if (existing.orgId) {
+          // 4/5. Validar membership atual na org da conversa
+          await this.orgs.assertMembership(userId, existing.orgId, 'USER');
+          effectiveOrgId = existing.orgId;
+        } else {
+          effectiveOrgId = null;
+        }
+        conversationId = existing.id;
+        const previous = await this.prisma.message.findMany({
+          where: { conversationId: existing.id },
+          orderBy: { createdAt: 'desc' },
+          take: 6,
+          select: { role: true, content: true },
         });
-        if (existing) {
-          conversationId = existing.id;
-          // Validar membership atual da organização da conversa existente.
-          if (existing.orgId) {
-            await this.orgs.assertMembership(userId, existing.orgId, 'USER');
-            orgId = existing.orgId;
-          } else {
-            orgId = null;
-          }
-          const previous = await this.prisma.message.findMany({
-            where: { conversationId: existing.id },
-            orderBy: { createdAt: 'desc' },
-            take: 6,
-            select: { role: true, content: true },
-          });
-          for (const msg of previous.reverse()) {
-            if (msg.role === 'user' || msg.role === 'assistant') {
-              history.push({ role: msg.role, content: msg.content });
-            }
+        for (const msg of previous.reverse()) {
+          if (msg.role === 'user' || msg.role === 'assistant') {
+            history.push({ role: msg.role, content: msg.content });
           }
         }
       }
-      if (!conversationId) {
-        const conv = await this.prisma.conversation.create({
-          data: { userId, title: dto.message.slice(0, 60), orgId: orgId ?? undefined },
-        });
-        conversationId = conv.id;
-      }
-      await this.prisma.conversation.update({
-        where: { id: conversationId },
-        data: { updatedAt: new Date() },
-      });
-    } catch {
-      conversationId = dto.conversationId;
     }
 
-    if (!orgIds.length) {
+    // Se não houver conversa existente, validar orgId do DTO (se informado)
+    if (!conversationId) {
+      if (dto.orgId) {
+        await this.orgs.assertMembership(userId, dto.orgId, 'USER');
+        effectiveOrgId = dto.orgId;
+      } else {
+        effectiveOrgId = null;
+      }
+      const conv = await this.prisma.conversation.create({
+        data: { userId, title: dto.message.slice(0, 60), orgId: effectiveOrgId ?? undefined },
+      });
+      conversationId = conv.id;
+    }
+
+    await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: { updatedAt: new Date() },
+    });
+
+    // 6. Calcular orgIds finais somente depois da resolução.
+    let orgIds: string[] = [];
+    if (effectiveOrgId) {
+      orgIds = [effectiveOrgId];
+    } else {
       const memberships = await this.orgs.listUserOrgs(userId);
       orgIds = memberships.map((m: any) => m.orgId);
     }
-    if (orgId && !orgIds.includes(orgId)) orgIds = [orgId, ...orgIds];
-    // Sem org específica: incluir globais implicitamente no RagService (orgId null).
-    const context = await this.rag.search(dto.message, 2, history, { orgIds, orgId: orgId ?? undefined });
+
+    // Se o usuário não informou org e não há conversa, política: todas as orgs do usuário?
+    // Para busca global por padrão, manter somente globais quando não houver org selecionada.
+    // (Documentado: sem org selecionada => apenas documentos globais.)
+
+    const context = await this.rag.search(dto.message, 2, history, { orgIds, orgId: effectiveOrgId ?? undefined });
     const reply = context.length === 0
       ? NO_CONTEXT_REPLY
       : await this.rag.generate(dto.message, context, history);

@@ -6,20 +6,27 @@ export interface LlmGenerateOptions {
   retries?: number;
 }
 
+export interface LlmChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
 @Injectable()
 export class LlmService {
   private readonly logger = new Logger('LlmService');
   private readonly baseUrl: string;
   private readonly defaultModel: string;
   private readonly maxConcurrency: number;
+  private readonly maxQueue: number;
   private readonly embedTimeoutMs: number;
   private active = 0;
-  private queue: Array<() => void> = [];
+  private queue: Array<{ resolve: () => void; reject: (e: any) => void }> = [];
 
   constructor() {
     this.baseUrl = process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
     this.defaultModel = process.env.OLLAMA_MODEL ?? 'qwen2.5:3b';
     this.maxConcurrency = Number.parseInt(process.env.LLM_MAX_CONCURRENCY ?? '2', 10) || 2;
+    this.maxQueue = Number.parseInt(process.env.LLM_MAX_QUEUE ?? '10', 10) || 10;
     this.embedTimeoutMs = Number.parseInt(process.env.LLM_EMBED_TIMEOUT_MS ?? '30000', 10) || 30000;
   }
 
@@ -28,14 +35,19 @@ export class LlmService {
       this.active++;
       return;
     }
-    await new Promise<void>((resolve) => this.queue.push(resolve));
+    if (this.queue.length >= this.maxQueue) {
+      throw new Error('LLM queue full');
+    }
+    await new Promise<void>((resolve, reject) => {
+      this.queue.push({ resolve, reject });
+    });
     this.active++;
   }
 
   private release(): void {
     this.active = Math.max(0, this.active - 1);
     const next = this.queue.shift();
-    if (next) next();
+    if (next) next.resolve();
   }
 
   async generate(prompt: string, options: LlmGenerateOptions = {}): Promise<string> {
@@ -71,11 +83,41 @@ export class LlmService {
     throw new Error(`Ollama indisponível: ${lastError instanceof Error ? lastError.message : 'erro'}`);
   }
 
-  async isAvailable(): Promise<boolean> {
+  async chat(messages: LlmChatMessage[], options: LlmGenerateOptions = {}): Promise<string> {
+    const model = options.model ?? this.defaultModel;
+    const timeoutMs = options.timeoutMs ?? Number.parseInt(process.env.LLM_TIMEOUT_MS ?? '240000', 10);
+    await this.acquire();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(`${this.baseUrl}/api/tags`, { method: 'GET' });
+      const res = await fetch(`${this.baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, messages, stream: false, options: { temperature: 0.1 } }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) throw new Error(`Ollama HTTP ${res.status}`);
+      const json: any = await res.json();
+      return (json?.message?.content ?? json?.response ?? '').trim();
+    } catch (err) {
+      this.logger.warn(`Chat falhou: ${err instanceof Error ? err.message : 'erro'}`);
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      this.release();
+    }
+  }
+
+  async isAvailable(): Promise<boolean> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(`${this.baseUrl}/api/tags`, { method: 'GET', signal: controller.signal });
+      clearTimeout(timer);
       return res.ok;
     } catch {
+      clearTimeout(timer);
       return false;
     }
   }
@@ -83,6 +125,7 @@ export class LlmService {
   async embed(text: string, model?: string): Promise<number[] | null> {
     const m = model ?? process.env.OLLAMA_EMBED_MODEL;
     if (!m) return null;
+    await this.acquire();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.embedTimeoutMs);
     try {
@@ -100,6 +143,7 @@ export class LlmService {
       return null;
     } finally {
       clearTimeout(timer);
+      this.release();
     }
   }
 }

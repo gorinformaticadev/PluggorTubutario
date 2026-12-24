@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { LlmService } from '../llm/llm.service';
 
 const CHUNK_SIZE = 700;
 const CHUNK_OVERLAP = 120;
@@ -121,7 +122,7 @@ export class RagService {
   private readonly logger = new Logger('RagService');
   private embeddingWarned = false;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly llm: LlmService) {}
 
   private ollamaUrl(): string {
     return process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
@@ -136,45 +137,19 @@ export class RagService {
   }
 
   /**
-   * Gera embedding somente quando OLLAMA_EMBED_MODEL esta configurado com um
-   * modelo de embeddings disponivel. Sem ele, a busca usa relevancia lexical.
+   * Gera embedding via LlmService (centralizado).
    */
   async embed(text: string): Promise<number[] | null> {
     const model = this.embedModel();
-    if (!model) {
-      return null;
-    }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 30000);
+    if (!model) return null;
     try {
-      const res = await fetch(`${this.ollamaUrl()}/api/embed`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, input: text.slice(0, 4000) }),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      if (!res.ok) {
-        if (!this.embeddingWarned) {
-          this.embeddingWarned = true;
-          this.logger.warn(`Embedding indisponivel (${model}): HTTP ${res.status}. Usando busca lexical.`);
-        }
-        return null;
-      }
-      const data = (await res.json()) as { embeddings?: number[][]; embedding?: number[] };
-      if (Array.isArray(data.embeddings) && Array.isArray(data.embeddings[0])) {
-        return data.embeddings[0];
-      }
-      return Array.isArray(data.embedding) ? data.embedding : null;
-    } catch (err) {
-      clearTimeout(timer);
+      return await this.llm.embed(text, model);
+    } catch {
       if (!this.embeddingWarned) {
         this.embeddingWarned = true;
-        this.logger.warn(`Erro ao gerar embedding. Usando busca lexical.`);
+        this.logger.warn('Erro ao gerar embedding. Usando busca lexical.');
       }
       return null;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -245,31 +220,12 @@ export class RagService {
       { role: 'user', content: question },
     ];
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 240_000);
     try {
-      const res = await fetch(`${this.ollamaUrl()}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: this.ollamaModel(),
-          messages,
-          stream: false,
-          keep_alive: '30m',
-          options: { temperature: 0.1, top_p: 0.85, num_ctx: 4096, num_predict: 600 },
-        }),
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        return `Erro ao consultar o modelo: ${res.status}`;
-      }
-      const data = (await res.json()) as { message?: { content?: string }; response?: string };
-      return (data.message?.content ?? data.response ?? '').trim() || 'Sem resposta do modelo.';
+      const reply = await this.llm.chat(messages as any, { model: this.ollamaModel(), timeoutMs: 240000 });
+      return reply || 'Sem resposta do modelo.';
     } catch (err) {
       const reason = (err as Error).name === 'AbortError' ? 'tempo esgotado' : (err as Error).message;
       return `Erro de comunicação com o Ollama: ${reason}`;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -361,12 +317,12 @@ export class RagService {
     return chunks;
   }
 
-  private async createChunks(documentId: string, content: string): Promise<number> {
+  private async createChunks(documentId: string, content: string, client: any = this.prisma): Promise<number> {
     const chunks = this.chunk(content);
     let count = 0;
     for (let i = 0; i < chunks.length; i++) {
       const emb = await this.embed(chunks[i]);
-      await this.prisma.chunk.create({
+      await client.chunk.create({
         data: {
           documentId,
           content: chunks[i],
@@ -401,15 +357,17 @@ export class RagService {
         orgId: orgId ?? null,
       },
     });
-
-    const count = await this.createChunks(doc.id, content);
-
-    await this.prisma.document.update({
-      where: { id: doc.id },
-      data: { status: 'ready', chunkCount: count, syncError: null },
-    });
-
-    return { id: doc.id, chunkCount: count };
+    try {
+      const count = await this.createChunks(doc.id, content);
+      await this.prisma.document.update({
+        where: { id: doc.id },
+        data: { status: 'ready', chunkCount: count, syncError: null },
+      });
+      return { id: doc.id, chunkCount: count };
+    } catch (e: any) {
+      await this.prisma.document.update({ where: { id: doc.id }, data: { status: 'failed', syncError: String(e?.message ?? e).slice(0, 500) } }).catch(() => {});
+      throw e;
+    }
   }
 
   /** Atualiza um documento existente e regera os trechos. */
@@ -452,16 +410,18 @@ export class RagService {
         syncError: null,
       },
     });
-    await this.prisma.chunk.deleteMany({ where: { documentId: id } });
-
-    const count = await this.createChunks(id, content);
-
-    await this.prisma.document.update({
-      where: { id },
-      data: { status: 'ready', chunkCount: count },
-    });
-
-    return { id, chunkCount: count };
+    try {
+      let count = 0;
+      await this.prisma.$transaction(async (tx) => {
+        await tx.chunk.deleteMany({ where: { documentId: id } });
+        count = await this.createChunks(id, content, tx);
+        await tx.document.update({ where: { id }, data: { status: 'ready', chunkCount: count, syncError: null } });
+      });
+      return { id, chunkCount: count };
+    } catch (e: any) {
+      await this.prisma.document.update({ where: { id }, data: { status: 'failed', syncError: String(e?.message ?? e).slice(0, 500) } }).catch(() => {});
+      return null;
+    }
   }
 
   /** Busca os trechos mais relevantes para uma pergunta (BM25 lexical + embeddings opcionais). */

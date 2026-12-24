@@ -40,10 +40,15 @@ export class GovernanceService {
   }
 
   async createDraft(userId: string, orgId: string | null, data: { title: string; content: string }) {
-    if (orgId) await this.orgs.assertMembership(userId, orgId, 'USER');
+    if (!data?.title?.trim() || !data?.content?.trim()) throw new ForbiddenException('Título e conteúdo são obrigatórios.');
+    if (orgId) {
+      await this.orgs.assertMembership(userId, orgId, 'USER');
+    } else {
+      if (!(await this.isGlobalAdmin(userId))) throw new ForbiddenException('Apenas SUPER_ADMIN pode criar conhecimento global.');
+    }
     return this.prisma.$transaction(async (tx) => {
       const k = await tx.sharedKnowledge.create({
-        data: { orgId: orgId ?? null, title: data.title, content: data.content, status: 'draft', createdByUserId: userId, version: 1 },
+        data: { orgId: orgId ?? null, title: data.title.trim(), content: data.content, status: 'draft', createdByUserId: userId, version: 1 },
       });
       await tx.knowledgeVersion.create({
         data: { knowledgeId: k.id, version: 1, content: data.content, changeType: 'create', actorUserId: userId },
@@ -56,6 +61,7 @@ export class GovernanceService {
   async submitForReview(userId: string, id: string) {
     const k = await this.get(id, userId);
     if (k.createdByUserId !== userId) throw new ForbiddenException('Apenas o autor pode submeter.');
+    if (k.orgId) await this.orgs.assertMembership(userId, k.orgId, 'USER');
     if (k.status !== 'draft' && k.status !== 'rejected') throw new ForbiddenException('Estado inválido para submissão.');
     return this.prisma.$transaction(async (tx) => {
       const nextVersion = k.version + 1;
@@ -162,9 +168,16 @@ export class GovernanceService {
 
   async remove(userId: string, id: string) {
     const k = await this.get(id, userId);
-    // autor ou admin da org/global pode remover
     const isAuthor = k.createdByUserId === userId;
-    if (!isAuthor) await this.assertCanManageOrg(userId, k.orgId);
+    const canAuthorRemove = isAuthor && ['draft', 'rejected'].includes(k.status);
+    if (!canAuthorRemove) {
+      await this.assertCanManageOrg(userId, k.orgId);
+    }
+    // publicado: somente admin
+    if (k.status === 'published' && isAuthor && !(await this.isGlobalAdmin(userId))) {
+      // admin check already done above for non-author; author of published requires admin
+      try { await this.assertCanManageOrg(userId, k.orgId); } catch { throw new ForbiddenException('Conteúdo publicado não pode ser removido pelo autor.'); }
+    }
     return this.prisma.$transaction(async (tx) => {
       const nextVersion = k.version + 1;
       await tx.sharedKnowledge.update({ where: { id }, data: { deletedAt: new Date(), status: 'archived', version: nextVersion } });
