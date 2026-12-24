@@ -31,6 +31,9 @@ export default function AppHeader({
           <Link className={linkClass('/documentos')} href="/documentos">
             Conhecimento
           </Link>
+          <Link className={linkClass('/memoria')} href="/memoria">
+            Memória
+          </Link>
           <Link className={linkClass('/atualizacoes')} href="/atualizacoes">
             Atualizações
           </Link>

@@ -1,9 +1,8 @@
 import { Module } from '@nestjs/common';
-import { PrismaService } from './prisma/prisma.service';
+import { PrismaModule } from './prisma/prisma.module';
+import { AuthModule } from './auth/auth.module';
 import { HealthController } from './health/health.controller';
 import { AuthController } from './auth/auth.controller';
-import { AuthService } from './auth/auth.service';
-import { AuthGuard, RolesGuard } from './auth/auth.guard';
 import { UsersController } from './users/users.controller';
 import { UsersService } from './users/users.service';
 import { PrivacyService } from './privacy/privacy.service';
@@ -13,9 +12,23 @@ import { ChatController } from './chat/chat.controller';
 import { AdminController } from './admin/admin.controller';
 import { UpdatesController } from './updates/updates.controller';
 import { BackupController } from './backup/backup.controller';
+import { OrganizationsModule } from './organizations/organizations.module';
+import { MemoryModule } from './memory/memory.module';
+import { AuditModule } from './audit/audit.module';
+import { DeletionModule } from './deletion/deletion.module';
+import { LlmModule } from './llm/llm.module';
 
 @Module({
+  imports: [
+    PrismaModule,
+    AuthModule,
+    OrganizationsModule,
+    MemoryModule,
+    AuditModule,
+    DeletionModule,
+    LlmModule,
+  ],
   controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController],
-  providers: [PrismaService, AuthService, UsersService, AuthGuard, RolesGuard, PrivacyService, RagService],
+  providers: [UsersService, PrivacyService, RagService],
 })
 export class AppModule {}
