@@ -1,5 +1,7 @@
 # Arquitetura de Memória Individual, Aprendizado Coletivo e Validação do Núcleo de Agentes (Etapa 03)
 
+> **Nota de supersedência (DV-06/IT-06):** o schema inicial descrito neste relatório (especialmente `UserMemory` com `orgId` como proprietário/escopo e `MemoryVersion` com `orgId` obrigatório) foi **superado** pelas Etapas 04.1, 04.5 e 04.7. O modelo vigente é `UserMemory.ownerUserId` (proprietário) + `originOrgId` (contexto, anulável) e `MemoryVersion.userMemoryId`/`organizationMemoryId` anuláveis com CHECK de exclusividade. **Não implementar literalmente o schema de 03.** A referência histórica é preservada; este relatório é mantido como registro da evolução da arquitetura.
+
 - **Data da análise:** 2026-12-23
 - **Repositório do TributAI:** `https://github.com/gorinformaticadev/PluggorTubutario`
 - **Branch de trabalho:** `audit/tributai` (branch central de auditoria, criada a partir de `audit/tributai-etapa-02`, commit `f4d745e86634acdb33bb0fbe0b217c1eda2e36a1`)
