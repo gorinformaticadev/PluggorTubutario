@@ -1,0 +1,378 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../../generated/postgresql"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                  String    @id @default(cuid())
+  phone               String    @unique
+  passwordHash        String
+  role                String    @default("USER")
+  active              Boolean   @default(true)
+  mustChangePassword  Boolean   @default(false)
+  failedLoginAttempts   Int              @default(0)
+  lockedUntil           DateTime?
+  termsAcceptedVersion  String?
+  termsAcceptedAt       DateTime?
+  createdAt             DateTime         @default(now())
+  updatedAt             DateTime         @updatedAt
+  sessions              Session[]
+  termAcceptances       TermAcceptance[]
+  memberships           Membership[]
+  userMemories          UserMemory[]
+  deletionRequests      DeletionRequest[]
+}
+
+model TermAcceptance {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  version    String
+  acceptedAt DateTime @default(now())
+  ip         String?
+  userAgent  String?
+
+  @@index([userId])
+}
+
+model Session {
+  id         String    @id @default(cuid())
+  tokenHash  String    @unique
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt  DateTime
+  lastSeenAt DateTime  @default(now())
+  revokedAt  DateTime?
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId])
+}
+
+model Organization {
+  id        String       @id @default(cuid())
+  name      String
+  slug      String       @unique
+  status    String       @default("active") // active | inactive
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+  memberships Membership[]
+  orgMemories OrganizationMemory[]
+  sharedKnowledge SharedKnowledge[]
+  auditEvents AuditEvent[]
+  deletionRequests DeletionRequest[]
+}
+
+model Membership {
+  id        String   @id @default(cuid())
+  userId    String
+  orgId     String
+  role      String   @default("USER") // SUPER_ADMIN | ADMIN | USER
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, orgId])
+  @@index([orgId])
+}
+
+model Document {
+  id          String   @id @default(cuid())
+  title       String
+  source        String?  // origem (arquivo, url, manual)
+  content       String   // texto completo usado na busca (anotacoes + conteudo lido do link)
+  notes         String?  // anotacoes digitadas pelo administrador
+  mimeType      String?  @default("text/plain")
+  type          String   @default("knowledge") // knowledge | update
+  status        String   @default("ready") // ready | processing | error
+  chunkCount    Int      @default(0)
+  fetchedPages  Int      @default(0) // paginas lidas do link
+  lastSyncedAt  DateTime? // ultima leitura bem-sucedida do link
+  syncError     String?  // erro da ultima leitura do link
+  orgId         String?  // escopo organizacional opcional
+  createdAt     DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  chunks      Chunk[]
+}
+
+model Chunk {
+  id         String   @id @default(cuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  content    String
+  embedding  String?  // JSON array de números
+  position   Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  @@index([documentId])
+}
+
+model Conversation {
+  id        String    @id @default(cuid())
+  userId    String
+  orgId     String?
+  title     String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  messages  Message[]
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role           String       // user | assistant | system
+  content        String
+  sources        String?      // JSON array de chunk ids
+  createdAt      DateTime     @default(now())
+
+  @@index([conversationId])
+}
+
+model Setting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+// ===== MEMÓRIA =====
+
+model UserMemory {
+  id                String   @id @default(cuid())
+  ownerUserId       String
+  originOrgId       String?  // contexto de origem (anulável)
+  kind              String   @default("episodic") // episodic | semantic
+  category          String?
+  title             String?
+  content           String
+  canonicalKey      String?
+  confidence        Float    @default(0.5)
+  importance        Float    @default(0.5)
+  sensitivity       String   @default("normal") // normal | sensitive | restricted
+  status            String   @default("active") // active | superseded | deleted
+  currentVersionId  String?
+  sourceConversationId String?
+  validFrom         DateTime @default(now())
+  validUntil        DateTime?
+  expiresAt         DateTime?
+  lastAccessedAt    DateTime?
+  accessCount       Int      @default(0)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  deletedAt         DateTime?
+  owner             User     @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
+  versions          MemoryVersion[]
+  sources           MemorySource[]
+
+  @@index([ownerUserId])
+  @@index([originOrgId])
+  @@index([ownerUserId, kind, status])
+}
+
+model OrganizationMemory {
+  id               String   @id @default(cuid())
+  orgId            String
+  createdByUserId  String
+  title            String?
+  content          String
+  status           String   @default("active") // active | superseded | deleted
+  currentVersionId String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  deletedAt        DateTime?
+  org              Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  versions         MemoryVersion[]
+  sources          MemorySource[]
+
+  @@index([orgId])
+  @@index([orgId, status])
+}
+
+model MemoryVersion {
+  id                      String   @id @default(cuid())
+  memoryId                String   // = COALESCE(userMemoryId, organizationMemoryId)
+  version                 Int      @default(1)
+  content                 String
+  changeType              String   // create | update | correct | merge | supersede | delete
+  changeReason            String?
+  actorType               String   @default("user") // user | system | admin | job
+  ownerUserId             String   // autor/curador (não proprietário da memória)
+  previousVersionId       String?
+  contentHash             String?
+  createdAt               DateTime @default(now())
+  userMemoryId            String?
+  organizationMemoryId    String?
+  userMemory              UserMemory? @relation(fields: [userMemoryId], references: [id], onDelete: Cascade)
+  organizationMemory      OrganizationMemory? @relation(fields: [organizationMemoryId], references: [id], onDelete: Cascade)
+
+  @@unique([id, memoryId])
+  @@index([memoryId])
+  @@index([userMemoryId])
+  @@index([organizationMemoryId])
+}
+
+model MemorySource {
+  id                      String   @id @default(cuid())
+  memoryId                String
+  versionId               String?
+  sourceType              String   // message | conversation_summary | user_correction | knowledge_document | admin
+  conversationId          String?
+  messageId               String?
+  documentId              String?
+  sourceLabel             String?
+  quoteHash               String?
+  createdAt               DateTime @default(now())
+  userMemoryId            String?
+  organizationMemoryId    String?
+  userMemory              UserMemory? @relation(fields: [userMemoryId], references: [id], onDelete: Cascade)
+  organizationMemory      OrganizationMemory? @relation(fields: [organizationMemoryId], references: [id], onDelete: Cascade)
+
+  @@index([memoryId])
+  @@index([userMemoryId])
+  @@index([organizationMemoryId])
+}
+
+model MemoryEmbedding {
+  id         String   @id @default(cuid())
+  memoryId   String
+  orgId      String?
+  userId     String?
+  model      String
+  dimensions Int
+  vector     String   // JSON array
+  contentHash String?
+  createdAt  DateTime @default(now())
+
+  @@index([memoryId])
+  @@index([orgId, userId])
+  @@unique([memoryId, model])
+}
+
+// ===== CONHECIMENTO COMPARTILHADO =====
+
+model SharedKnowledge {
+  id              String   @id @default(cuid())
+  orgId           String?  // null = global aprovado
+  title           String
+  content         String
+  status          String   @default("draft") // draft | pending_review | approved | published | rejected | archived
+  version         Int      @default(1)
+  currentVersionId String?
+  provenance      String?  // JSON de proveniência
+  createdByUserId String
+  approvedByUserId String?
+  approvedAt      DateTime?
+  publishedAt     DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  deletedAt       DateTime?
+  org             Organization? @relation(fields: [orgId], references: [id], onDelete: SetNull)
+  versions        KnowledgeVersion[]
+  sources         KnowledgeSource[]
+
+  @@index([orgId])
+  @@index([status])
+}
+
+model KnowledgeVersion {
+  id            String   @id @default(cuid())
+  knowledgeId   String
+  version       Int
+  content       String
+  changeType    String   // create | update | approve | publish | reject | archive
+  changeReason  String?
+  actorUserId   String?
+  createdAt     DateTime @default(now())
+  knowledge     SharedKnowledge @relation(fields: [knowledgeId], references: [id], onDelete: Cascade)
+
+  @@index([knowledgeId])
+  @@unique([knowledgeId, version])
+}
+
+model KnowledgeSource {
+  id           String   @id @default(cuid())
+  knowledgeId  String
+  sourceType   String   // document | url | memory | manual
+  sourceRef    String?
+  createdAt    DateTime @default(now())
+  knowledge    SharedKnowledge @relation(fields: [knowledgeId], references: [id], onDelete: Cascade)
+
+  @@index([knowledgeId])
+}
+
+// ===== AUDITORIA =====
+
+model AuditEvent {
+  id             String   @id @default(cuid())
+  orgId          String?  // contexto imutável (anulável para ações de plataforma)
+  action         String
+  resourceType   String
+  resourceId     String
+  orgContextHash String?  // pseudonimizado (não anonimizado)
+  metadata       String?  // JSON mínimo, sem PII
+  createdAt      DateTime @default(now())
+  org            Organization? @relation(fields: [orgId], references: [id], onDelete: SetNull)
+  actorLink      AuditActorLink?
+
+  @@index([orgId])
+  @@index([resourceType, resourceId])
+  @@index([createdAt])
+}
+
+model AuditActorLink {
+  id          String     @id @default(cuid())
+  auditEventId String    @unique
+  actorUserId String?    // nulificável (desvinculação sem modificar o evento)
+  actorType   String     @default("user") // user | system | admin | job
+  createdAt   DateTime   @default(now())
+  auditEvent  AuditEvent @relation(fields: [auditEventId], references: [id], onDelete: Cascade)
+
+  @@index([actorUserId])
+}
+
+// ===== EXCLUSÃO =====
+
+model DeletionRequest {
+  id                   String   @id @default(cuid())
+  subjectType          String   // user_memory | org_memory | conversation | document | user | ...
+  subjectHash          String
+  subjectRef           String?  // identificador criptografado (AES-256-GCM) para reprocessamento
+  subjectRefKeyVersion String?  // versão da chave de criptografia usada em subjectRef
+  subjectHashKeyVersion String? // versão da chave HMAC usada em subjectHash
+  requesterUserId      String
+  orgId                String?
+  status               String   @default("pending") // pending | processing | completed | failed
+  reason               String?
+  attempts             Int      @default(0)
+  lastError            String?
+  createdAt            DateTime @default(now())
+  processingStartedAt   DateTime?
+  processingToken      String?
+  completedAt          DateTime?
+  requester            User     @relation(fields: [requesterUserId], references: [id], onDelete: Cascade)
+  org                  Organization? @relation(fields: [orgId], references: [id], onDelete: SetNull)
+  tombstones           DeletionTombstone[]
+
+  @@index([subjectType, subjectHash])
+  @@index([orgId])
+}
+
+model DeletionTombstone {
+  id          String   @id @default(cuid())
+  deletionRequestId String? @unique
+  subjectType String
+  subjectHash String
+  keyVersion  String
+  createdAt   DateTime @default(now())
+  deletionRequest DeletionRequest? @relation(fields: [deletionRequestId], references: [id], onDelete: SetNull)
+
+  @@index([subjectType, subjectHash])
+}

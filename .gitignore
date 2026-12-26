@@ -15,3 +15,6 @@ frontend/.next/
 
 # Freebuff agent working directory
 .freebuff/
+
+# Prisma generated client (PostgreSQL homologation; regenerate with prisma generate)
+backend/generated/

@@ -42,7 +42,7 @@ Valores inteiros malformados de LLM caem no padrão com aviso de log e nunca sã
 - SQLite via Prisma; migrações em `backend/prisma/migrations/` (12 migrações; a mais recente adiciona lease/token e unicidade de tombstone).
 - Aplicar: `cd backend && npx prisma migrate deploy`.
 - Triggers SQLite tornam `AuditEvent` append-only e garantem consistência de `MemoryVersion`/`MemorySource`.
-- **PostgreSQL não é suportado pelo schema atual (`provider = "sqlite"`)** e não foi validado. Testes em SQLite não comprovam comportamento PostgreSQL, locks ou múltiplas instâncias.
+- O schema de produção permanece SQLite (`provider = "sqlite"`). A homologação PostgreSQL local foi executada nesta etapa com configuração independente (`backend/prisma/postgresql/`): 2 migrações aplicadas em banco vazio, triggers equivalentes em PL/pgSQL, 20 testes PostgreSQL aprovados (schema, constraints, transações, concorrência, idempotência, multi-instância simulada, isolamento, privacidade, recuperação). PostgreSQL em produção/VPS ainda não foi validado; testes HTTP de ponta a ponta contra PostgreSQL não foram executados.
 
 ## 4. Criptografia e gestão de chaves
 
@@ -93,7 +93,7 @@ Valores inteiros malformados de LLM caem no padrão com aviso de log e nunca sã
 | Privacy Guard e prompt injection (estrutura do prompt) | Implementado e testado (unitário/HTTP) |
 | Rotação/fail-closed de chaves | Implementado e testado (unitário/HTTP) |
 | Banco novo e banco existente | Validação SQLite executada |
-| PostgreSQL 17, múltiplas instâncias, carga | **Bloqueado / não validado** (sem ambiente PostgreSQL; schema SQLite) |
+| PostgreSQL 17 (homologação local) | schema PostgreSQL independente | `TRIBUTAI_PG_TEST=1 node --test tests/stage09.postgresql.test.mjs` | APROVADO COM RESSALVAS | 20/20 testes; HTTP de ponta a ponta e instâncias HTTP completas não executados |
 | Ollama com `qwen2.5:3b` / benchmarks | **Bloqueado** (modelo não disponível; não medido) |
 | CI em GitHub Actions | Executado com sucesso (Backend e Frontend verdes) |
 | LGPD / decisões J-01 a J-11 | **Pendente de decisão jurídica/empresarial**; conformidade não declarada |
