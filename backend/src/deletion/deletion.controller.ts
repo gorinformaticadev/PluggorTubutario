@@ -18,6 +18,11 @@ export class DeletionController {
     return this.deletion.listRequests(req.user!.id, q?.orgId);
   }
 
+  @Get('requests/:id')
+  get(@Param('id') id: string, @Req() req: RequestLike) {
+    return this.deletion.getRequest(req.user!.id, id);
+  }
+
   @Post('requests/:id/process')
   process(@Param('id') id: string, @Req() req: RequestLike) {
     return this.deletion.processRequest(req.user!.id, id);

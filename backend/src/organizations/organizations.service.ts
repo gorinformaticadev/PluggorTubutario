@@ -64,12 +64,12 @@ export class OrganizationsService {
     await this.prisma.membership.deleteMany({ where: { userId, orgId } });
   }
 
-  async getMembership(userId: string, orgId: string) {
-    return this.prisma.membership.findUnique({ where: { userId_orgId: { userId, orgId } } });
+  async getMembership(userId: string, orgId: string, client: any = this.prisma) {
+    return client.membership.findUnique({ where: { userId_orgId: { userId, orgId } } });
   }
 
-  async assertMembership(userId: string, orgId: string, minRole?: OrgRole) {
-    const m = await this.getMembership(userId, orgId);
+  async assertMembership(userId: string, orgId: string, minRole?: OrgRole, client: any = this.prisma) {
+    const m = await this.getMembership(userId, orgId, client);
     if (!m || !m.active) {
       throw new ForbiddenException('Acesso à organização negado.');
     }

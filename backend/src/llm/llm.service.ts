@@ -11,6 +11,28 @@ export interface LlmChatMessage {
   content: string;
 }
 
+/** Converte inteiro positivo/zero sem aceitar prefixo parcial (ex.: "2abc"). */
+function parseStrictInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  name: string,
+  logger: Logger,
+): number {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) {
+    logger.warn(`${name} inválido (${JSON.stringify(raw)}); usando valor padrão ${fallback}.`);
+    return fallback;
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < min) {
+    logger.warn(`${name} fora do intervalo (${JSON.stringify(raw)}); usando valor padrão ${fallback}.`);
+    return fallback;
+  }
+  return n;
+}
+
 @Injectable()
 export class LlmService {
   private readonly logger = new Logger('LlmService');
@@ -19,18 +41,29 @@ export class LlmService {
   private readonly maxConcurrency: number;
   private readonly maxQueue: number;
   private readonly embedTimeoutMs: number;
+  private readonly configuredTimeoutMs: number | null;
   private active = 0;
   private queue: Array<{ resolve: () => void; reject: (e: any) => void }> = [];
 
   constructor() {
     this.baseUrl = process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
     this.defaultModel = process.env.OLLAMA_MODEL ?? 'qwen2.5:3b';
-    const mc = Number.parseInt(process.env.LLM_MAX_CONCURRENCY ?? '2', 10);
-    this.maxConcurrency = Number.isFinite(mc) && mc >= 1 ? mc : 2;
-    const mq = Number.parseInt(process.env.LLM_MAX_QUEUE ?? '10', 10);
-    this.maxQueue = Number.isFinite(mq) && mq >= 0 ? mq : 10;
-    const et = Number.parseInt(process.env.LLM_EMBED_TIMEOUT_MS ?? '30000', 10);
-    this.embedTimeoutMs = Number.isFinite(et) && et > 0 ? et : 30000;
+    this.maxConcurrency = parseStrictInt(process.env.LLM_MAX_CONCURRENCY, 2, 1, 'LLM_MAX_CONCURRENCY', this.logger);
+    this.maxQueue = parseStrictInt(process.env.LLM_MAX_QUEUE, 10, 0, 'LLM_MAX_QUEUE', this.logger);
+    this.embedTimeoutMs = parseStrictInt(process.env.LLM_EMBED_TIMEOUT_MS, 30000, 1, 'LLM_EMBED_TIMEOUT_MS', this.logger);
+    const rawTimeout = process.env.LLM_TIMEOUT_MS;
+    if (rawTimeout === undefined || rawTimeout === null || String(rawTimeout).trim() === '') {
+      this.configuredTimeoutMs = null;
+    } else {
+      const trimmed = String(rawTimeout).trim();
+      const n = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+      if (!Number.isSafeInteger(n) || n < 1) {
+        this.logger.warn(`LLM_TIMEOUT_MS inválido (${JSON.stringify(rawTimeout)}); usando valor padrão.`);
+        this.configuredTimeoutMs = null;
+      } else {
+        this.configuredTimeoutMs = n;
+      }
+    }
   }
 
   private async acquire(): Promise<void> {
@@ -59,8 +92,7 @@ export class LlmService {
 
   async generate(prompt: string, options: LlmGenerateOptions = {}): Promise<string> {
     const model = options.model ?? this.defaultModel;
-    const envTimeout = Number.parseInt(process.env.LLM_TIMEOUT_MS ?? '60000', 10);
-    const timeoutMs = options.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 60000);
+    const timeoutMs = options.timeoutMs ?? this.configuredTimeoutMs ?? 60000;
     const retries = options.retries ?? 1;
     let lastError: any;
     for (let attempt = 0; attempt <= retries; attempt++) {
@@ -93,8 +125,7 @@ export class LlmService {
 
   async chat(messages: LlmChatMessage[], options: LlmGenerateOptions = {}): Promise<string> {
     const model = options.model ?? this.defaultModel;
-    const envTimeout = Number.parseInt(process.env.LLM_TIMEOUT_MS ?? '240000', 10);
-    const timeoutMs = options.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 240000);
+    const timeoutMs = options.timeoutMs ?? this.configuredTimeoutMs ?? 240000;
     await this.acquire();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);

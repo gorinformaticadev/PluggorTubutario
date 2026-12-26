@@ -1,19 +1,41 @@
-import { Injectable, ForbiddenException, NotFoundException, ConflictException } from '@nestjs/common';
+import { Injectable, Logger, ForbiddenException, NotFoundException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrganizationsService } from '../organizations/organizations.service';
 import { AuditService } from '../audit/audit.service';
-import { createHmac, createCipheriv, createDecipheriv, randomBytes, createHash } from 'crypto';
+import { createHmac, createCipheriv, createDecipheriv, randomBytes, randomUUID, createHash, timingSafeEqual } from 'crypto';
 
 const ABANDONED_MS = 5 * 60 * 1000;
+const HMAC_VERSION_PREFIX = 'hmac-sha256-';
+const ENCRYPTION_VERSION_PREFIX = 'aes-256-gcm-';
+
+class ReferenceValidationError extends Error {
+  constructor(public readonly code: string) {
+    super(code);
+  }
+}
+
+function normalizeHmacVersion(value: string): string {
+  const v = String(value ?? '').trim().toLowerCase().replace(/_/g, '-');
+  if (!v) return `${HMAC_VERSION_PREFIX}v1`;
+  return v.startsWith(HMAC_VERSION_PREFIX) ? v : `${HMAC_VERSION_PREFIX}${v}`;
+}
+
+function normalizeEncryptionVersion(value: string): string {
+  const v = String(value ?? '').trim().toLowerCase().replace(/_/g, '-');
+  if (!v) return `${ENCRYPTION_VERSION_PREFIX}v1`;
+  return v.startsWith(ENCRYPTION_VERSION_PREFIX) ? v : `${ENCRYPTION_VERSION_PREFIX}${v}`;
+}
 
 @Injectable()
 export class DeletionService {
+  private readonly logger = new Logger('DeletionService');
+
   private readonly hmacKey: string;
-  private hmacKeyVersion: string;
+  private readonly hmacKeyVersion: string;
   private readonly hmacKeyRing = new Map<string, string>();
 
   private readonly encryptionKey: string;
-  private encryptionKeyVersion: string;
+  private readonly encryptionKeyVersion: string;
   private readonly encryptionKeyRing = new Map<string, string>();
 
   constructor(
@@ -35,14 +57,14 @@ export class DeletionService {
     } else {
       this.hmacKey = rawHmac.trim();
     }
-    this.hmacKeyVersion = (process.env.DELETION_ACTIVE_KEY_VERSION || 'hmac-sha256-v1').trim();
-    this.hmacKeyRing.set(this.hmacKeyVersion, this.hmacKey);
+    this.hmacKeyVersion = normalizeHmacVersion(process.env.DELETION_ACTIVE_KEY_VERSION || 'hmac-sha256-v1');
     for (const [k, v] of Object.entries(process.env)) {
       if (k.startsWith('DELETION_HMAC_KEY_') && v && v.trim().length >= 32) {
-        const ver = k.replace('DELETION_HMAC_KEY_', '').toLowerCase().replace(/_/g, '-');
-        this.hmacKeyRing.set(`hmac-sha256-${ver}`, v.trim());
+        const ver = normalizeHmacVersion(k.slice('DELETION_HMAC_KEY_'.length));
+        this.hmacKeyRing.set(ver, v.trim());
       }
     }
+    this.hmacKeyRing.set(this.hmacKeyVersion, this.hmacKey);
 
     // --- Encryption key (independente do HMAC) ---
     const rawEnc = process.env.DELETION_ENCRYPTION_KEY;
@@ -56,99 +78,158 @@ export class DeletionService {
     } else {
       this.encryptionKey = rawEnc.trim();
     }
-    this.encryptionKeyVersion = (process.env.DELETION_ACTIVE_ENCRYPTION_KEY_VERSION || 'aes-256-gcm-v1').trim();
-    this.encryptionKeyRing.set(this.encryptionKeyVersion, this.encryptionKey);
+    this.encryptionKeyVersion = normalizeEncryptionVersion(process.env.DELETION_ACTIVE_ENCRYPTION_KEY_VERSION || 'aes-256-gcm-v1');
     for (const [k, v] of Object.entries(process.env)) {
       if (k.startsWith('DELETION_ENCRYPTION_KEY_') && v && v.trim().length >= 32) {
-        const ver = k.replace('DELETION_ENCRYPTION_KEY_', '').toLowerCase().replace(/_/g, '-');
-        this.encryptionKeyRing.set(`aes-256-gcm-${ver}`, v.trim());
+        const ver = normalizeEncryptionVersion(k.slice('DELETION_ENCRYPTION_KEY_'.length));
+        this.encryptionKeyRing.set(ver, v.trim());
       }
     }
+    this.encryptionKeyRing.set(this.encryptionKeyVersion, this.encryptionKey);
   }
 
-  private hmacSubject(subjectType: string, subjectId: string, keyVersion?: string): string {
-    const ver = keyVersion || this.hmacKeyVersion;
-    const key = this.hmacKeyRing.get(ver) ?? this.hmacKey;
+  private hmacKeyFor(version?: string | null): string {
+    const ver = version ? normalizeHmacVersion(version) : this.hmacKeyVersion;
+    const key = this.hmacKeyRing.get(ver);
+    if (!key) {
+      throw new Error(`Versão de chave HMAC indisponível: ${ver}`);
+    }
+    return key;
+  }
+
+  private encryptionKeyFor(version?: string | null): string {
+    const ver = version ? normalizeEncryptionVersion(version) : this.encryptionKeyVersion;
+    const key = this.encryptionKeyRing.get(ver);
+    if (!key) {
+      throw new Error(`Versão de chave de criptografia indisponível: ${ver}`);
+    }
+    return key;
+  }
+
+  private hmacSubject(subjectType: string, subjectId: string, keyVersion?: string | null): string {
+    const key = this.hmacKeyFor(keyVersion);
     return createHmac('sha256', key).update(`${subjectType}:${subjectId}`).digest('hex');
   }
 
-  private encryptionKeyBuffer(version?: string): Buffer {
-    const ver = version || this.encryptionKeyVersion;
-    const key = this.encryptionKeyRing.get(ver) ?? this.encryptionKey;
+  private encryptionKeyBuffer(version?: string | null): Buffer {
+    const key = this.encryptionKeyFor(version);
     return createHash('sha256').update(key).digest();
   }
 
   keyForVersion(version: string): string | null {
-    return this.hmacKeyRing.get(version) ?? null;
+    return this.hmacKeyRing.get(normalizeHmacVersion(version)) ?? null;
   }
 
   encryptionKeyForVersion(version: string): string | null {
-    return this.encryptionKeyRing.get(version) ?? null;
+    return this.encryptionKeyRing.get(normalizeEncryptionVersion(version)) ?? null;
   }
 
-  private async isGlobalAdmin(userId: string): Promise<boolean> {
-    const u = await this.prisma.user.findUnique({ where: { id: userId }, select: { role: true, active: true } });
+  private async isGlobalAdmin(userId: string, client: any = this.prisma): Promise<boolean> {
+    const u = await client.user.findUnique({ where: { id: userId }, select: { role: true, active: true } });
     return !!u && u.active && u.role === 'SUPER_ADMIN';
   }
 
-  private async authorizeSubject(userId: string, orgId: string | null, subjectType: string, subjectId: string) {
-    const globalAdmin = await this.isGlobalAdmin(userId);
-
+  /**
+   * Autorização sobre o recurso real (subjectType/subjectId).
+   * Lança NotFoundException se o recurso não existir, salvo allowMissing=true.
+   * Nunca usa orgId ou requesterUserId como substituto da propriedade/escopo real.
+   */
+  private async authorizeResource(
+    userId: string,
+    orgId: string | null,
+    subjectType: string,
+    subjectId: string,
+    isRequester: boolean,
+    globalAdmin: boolean,
+    allowMissing: boolean,
+  ): Promise<void> {
     if (subjectType === 'user_memory') {
       const mem = await this.prisma.userMemory.findUnique({ where: { id: subjectId } });
-      if (!mem) throw new NotFoundException('Memória não encontrada.');
-      if (!globalAdmin) {
-        if (mem.ownerUserId !== userId) throw new ForbiddenException('Acesso negado.');
-        // coerência de originOrgId com orgId fornecido pelo cliente
-        if (orgId && mem.originOrgId && mem.originOrgId !== orgId) throw new ForbiddenException('Escopo inválido.');
-        if (orgId && !mem.originOrgId) throw new ForbiddenException('Escopo inválido.');
+      if (!mem) {
+        if (!allowMissing) throw new NotFoundException('Memória não encontrada.');
+        return this.authorizeMissingResource(userId, orgId, subjectType, isRequester, globalAdmin);
       }
-      return;
+      // Memória pessoal: membership organizacional não substitui propriedade.
+      if (orgId && mem.originOrgId && mem.originOrgId !== orgId) throw new ForbiddenException('Escopo inválido.');
+      if (orgId && !mem.originOrgId) throw new ForbiddenException('Escopo inválido.');
+      if (globalAdmin) return;
+      if (mem.ownerUserId === userId) return;
+      throw new ForbiddenException('Acesso negado.');
     }
 
     if (subjectType === 'org_memory') {
       const mem = await this.prisma.organizationMemory.findUnique({ where: { id: subjectId } });
-      if (!mem) throw new NotFoundException('Memória não encontrada.');
-      const resourceOrgId = mem.orgId;
-      if (orgId && resourceOrgId && orgId !== resourceOrgId) throw new ForbiddenException('Escopo inválido.');
-      if (orgId && !resourceOrgId) throw new ForbiddenException('Escopo inválido.');
-      if (!globalAdmin) {
-        if (!resourceOrgId) throw new ForbiddenException('Acesso negado.');
-        await this.orgs.assertMembership(userId, resourceOrgId, 'ADMIN');
+      if (!mem) {
+        if (!allowMissing) throw new NotFoundException('Memória não encontrada.');
+        return this.authorizeMissingResource(userId, orgId, subjectType, isRequester, globalAdmin);
       }
+      if (orgId && orgId !== mem.orgId) throw new ForbiddenException('Escopo inválido.');
+      if (globalAdmin) return;
+      await this.orgs.assertMembership(userId, mem.orgId, 'ADMIN');
       return;
     }
 
     if (subjectType === 'conversation') {
       const conv = await this.prisma.conversation.findUnique({ where: { id: subjectId } });
-      if (!conv) throw new NotFoundException('Conversa não encontrada.');
-      const resourceOrgId = conv.orgId;
-      if (orgId && resourceOrgId && orgId !== resourceOrgId) throw new ForbiddenException('Escopo inválido.');
-      if (orgId && !resourceOrgId) throw new ForbiddenException('Escopo inválido.');
-      const isOwner = conv.userId === userId;
-      if (!globalAdmin && !isOwner) {
-        if (!resourceOrgId) throw new ForbiddenException('Acesso negado.');
-        await this.orgs.assertMembership(userId, resourceOrgId, 'ADMIN');
+      if (!conv) {
+        if (!allowMissing) throw new NotFoundException('Conversa não encontrada.');
+        return this.authorizeMissingResource(userId, orgId, subjectType, isRequester, globalAdmin);
       }
-      // owner allowed even without admin
-      if (!globalAdmin && isOwner) return;
+      if (orgId && orgId !== (conv.orgId ?? null)) throw new ForbiddenException('Escopo inválido.');
+      if (globalAdmin) return;
+      if (conv.userId === userId) return;
+      if (!conv.orgId) throw new ForbiddenException('Acesso negado.');
+      await this.orgs.assertMembership(userId, conv.orgId, 'ADMIN');
       return;
     }
 
     if (subjectType === 'document') {
       const doc = await this.prisma.document.findUnique({ where: { id: subjectId } });
-      if (!doc) throw new NotFoundException('Documento não encontrado.');
-      const resourceOrgId = doc.orgId;
-      if (orgId && resourceOrgId && orgId !== resourceOrgId) throw new ForbiddenException('Escopo inválido.');
-      if (orgId && !resourceOrgId) throw new ForbiddenException('Escopo inválido.');
-      if (!globalAdmin) {
-        if (!resourceOrgId) throw new ForbiddenException('Acesso negado.');
-        await this.orgs.assertMembership(userId, resourceOrgId, 'ADMIN');
+      if (!doc) {
+        if (!allowMissing) throw new NotFoundException('Documento não encontrado.');
+        return this.authorizeMissingResource(userId, orgId, subjectType, isRequester, globalAdmin);
       }
+      if (orgId && orgId !== (doc.orgId ?? null)) throw new ForbiddenException('Escopo inválido.');
+      if (globalAdmin) return;
+      if (!doc.orgId) throw new ForbiddenException('Acesso negado.');
+      await this.orgs.assertMembership(userId, doc.orgId, 'ADMIN');
       return;
     }
 
     throw new ForbiddenException(`Tipo de sujeito não suportado: ${subjectType}`);
+  }
+
+  private async authorizeMissingResource(
+    userId: string,
+    orgId: string | null,
+    subjectType: string,
+    isRequester: boolean,
+    globalAdmin: boolean,
+  ): Promise<void> {
+    if (globalAdmin) return;
+    if (subjectType === 'user_memory') {
+      if (isRequester) return;
+      throw new ForbiddenException('Acesso negado.');
+    }
+    if (subjectType === 'conversation') {
+      if (isRequester) return;
+      if (orgId) {
+        await this.orgs.assertMembership(userId, orgId, 'ADMIN');
+        return;
+      }
+      throw new ForbiddenException('Acesso negado.');
+    }
+    if (subjectType === 'org_memory' || subjectType === 'document') {
+      if (!orgId) throw new ForbiddenException('Acesso negado.');
+      await this.orgs.assertMembership(userId, orgId, 'ADMIN');
+      return;
+    }
+    throw new ForbiddenException('Acesso negado.');
+  }
+
+  private async authorizeSubject(userId: string, orgId: string | null, subjectType: string, subjectId: string) {
+    const globalAdmin = await this.isGlobalAdmin(userId);
+    await this.authorizeResource(userId, orgId, subjectType, subjectId, false, globalAdmin, false);
   }
 
   async requestDeletion(actorUserId: string, orgId: string | null, subjectType: string, subjectId: string, reason?: string) {
@@ -178,13 +259,14 @@ export class DeletionService {
     // process immediately; failures are persisted and can be retried
     try {
       await this.processAttempt(req.id, subjectType, subjectId, effectiveOrgId, actorUserId, subjectHash);
-    } catch (e) {
-      // request already marked failed
+    } catch {
+      // request already marked failed when processing failed
     }
     return this.prisma.deletionRequest.findUnique({ where: { id: req.id } }) as any;
   }
 
-  private async claim(requestId: string): Promise<boolean> {
+  private async claim(requestId: string): Promise<string | null> {
+    const token = randomUUID();
     const threshold = new Date(Date.now() - ABANDONED_MS);
     const res = await this.prisma.deletionRequest.updateMany({
       where: {
@@ -193,43 +275,91 @@ export class DeletionService {
           { status: 'pending' },
           { status: 'failed' },
           { status: 'processing', processingStartedAt: { lt: threshold } },
+          { status: 'processing', processingStartedAt: null },
         ],
       },
-      data: { status: 'processing', processingStartedAt: new Date(), attempts: { increment: 1 }, lastError: null },
+      data: {
+        status: 'processing',
+        processingStartedAt: new Date(),
+        processingToken: token,
+        attempts: { increment: 1 },
+        lastError: null,
+      },
     });
-    return res.count === 1;
+    return res.count === 1 ? token : null;
   }
 
-  private async processAttempt(requestId: string, subjectType: string, subjectId: string, orgId: string | null, actorUserId: string, expectedHash?: string) {
+  private async processAttempt(
+    requestId: string,
+    subjectType: string,
+    subjectId: string,
+    orgId: string | null,
+    actorUserId: string,
+    expectedHash?: string,
+  ) {
     const req = await this.prisma.deletionRequest.findUnique({ where: { id: requestId } });
     if (!req) throw new NotFoundException('Solicitação não encontrada.');
     if (req.status === 'completed') return;
     if (expectedHash && req.subjectHash !== expectedHash) throw new ForbiddenException('Integridade inválida.');
 
-    // revalidar autorização antes do processamento
-    await this.authorizeSubject(actorUserId, orgId, subjectType, subjectId);
+    // Revalidar autorização sobre o recurso real antes de assumir o processamento.
+    await this.authorizeByRequest(actorUserId, req, { recordValidationFailure: false });
 
-    const claimed = await this.claim(requestId);
-    if (!claimed) throw new ConflictException('Solicitação não disponível para processamento.');
+    const token = await this.claim(requestId);
+    if (!token) throw new ConflictException('Solicitação não disponível para processamento.');
 
     try {
       await this.prisma.$transaction(async (tx) => {
+        // Confirma o lease e renova o timestamp dentro da transação de expurgo.
+        const owned = await tx.deletionRequest.updateMany({
+          where: { id: requestId, status: 'processing', processingToken: token },
+          data: { processingStartedAt: new Date() },
+        });
+        if (owned.count !== 1) throw new ConflictException('Lease de processamento perdido.');
+
         await this.purge(tx, subjectType, subjectId);
         await this.verifyPurged(tx, subjectType, subjectId);
 
-        const existingTomb = await tx.deletionTombstone.findFirst({ where: { deletionRequestId: requestId } });
-        if (!existingTomb) {
-          await tx.deletionTombstone.create({
-            data: { deletionRequestId: requestId, subjectType, subjectHash: req.subjectHash, keyVersion: req.subjectHashKeyVersion || this.hmacKeyVersion },
-          });
-        }
-        await tx.deletionRequest.update({ where: { id: requestId }, data: { status: 'completed', completedAt: new Date(), lastError: null } });
-        await this.audit.log({ orgId, action: 'deletion.complete', resourceType: subjectType, resourceId: subjectId, actorUserId, actorType: 'user', metadata: { deletionRequestId: requestId } }, tx);
+        // Unicidade de deletionRequestId em DeletionTombstone garante idempotência.
+        await tx.deletionTombstone.upsert({
+          where: { deletionRequestId: requestId },
+          update: {},
+          create: {
+            deletionRequestId: requestId,
+            subjectType,
+            subjectHash: req.subjectHash,
+            keyVersion: req.subjectHashKeyVersion || this.hmacKeyVersion,
+          },
+        });
+
+        const done = await tx.deletionRequest.updateMany({
+          where: { id: requestId, status: 'processing', processingToken: token },
+          data: { status: 'completed', completedAt: new Date(), lastError: null, processingToken: null },
+        });
+        if (done.count !== 1) throw new ConflictException('Lease de processamento perdido.');
+
+        await this.audit.log(
+          { orgId, action: 'deletion.complete', resourceType: subjectType, resourceId: subjectId, actorUserId, actorType: 'user', metadata: { deletionRequestId: requestId } },
+          tx,
+        );
       });
     } catch (e: any) {
       const msg = this.sanitizeError(e?.message);
-      await this.prisma.deletionRequest.update({ where: { id: requestId }, data: { status: 'failed', lastError: msg } });
-      await this.audit.log({ orgId, action: 'deletion.failed', resourceType: subjectType, resourceId: subjectId, actorUserId, actorType: 'user', metadata: { deletionRequestId: requestId, error: msg } });
+      const failed = await this.prisma.deletionRequest.updateMany({
+        where: { id: requestId, status: 'processing', processingToken: token },
+        data: { status: 'failed', lastError: msg, processingToken: null },
+      });
+      if (failed.count === 1) {
+        await this.audit.log({
+          orgId,
+          action: 'deletion.failed',
+          resourceType: subjectType,
+          resourceId: subjectId,
+          actorUserId,
+          actorType: 'user',
+          metadata: { deletionRequestId: requestId, error: msg },
+        });
+      }
       throw e;
     }
   }
@@ -244,7 +374,9 @@ export class DeletionService {
   }
 
   private decryptSubject(ref: string, version?: string | null): { subjectId: string } {
+    if (typeof ref !== 'string' || ref.length < 16) throw new Error('referência inválida');
     const buf = Buffer.from(ref, 'base64');
+    if (buf.length < 29) throw new Error('referência inválida');
     const iv = buf.subarray(0, 12);
     const tag = buf.subarray(12, 28);
     const ct = buf.subarray(28);
@@ -253,20 +385,182 @@ export class DeletionService {
       decipher.setAuthTag(tag);
       return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
     };
-    try {
-      return { subjectId: tryDecrypt(this.encryptionKeyBuffer(version || undefined)) };
-    } catch (e) {
-      // compatibilidade com registros antigos (versão ausente) criptografados com chave derivada legada
-      if (!version) {
-        try {
-          const legacy = createHash('sha256').update(this.hmacKey).digest();
-          return { subjectId: tryDecrypt(legacy) };
-        } catch {
-          throw e;
-        }
-      }
-      throw e;
+    if (version) {
+      // Versão declarada: usa exclusivamente a chave dessa versão (sem fallback silencioso).
+      return { subjectId: tryDecrypt(this.encryptionKeyBuffer(version)) };
     }
+    // Registro legado sem versão declarada: tenta a chave ativa e depois a derivação legada da chave HMAC.
+    try {
+      return { subjectId: tryDecrypt(this.encryptionKeyBuffer()) };
+    } catch (e) {
+      try {
+        const legacy = createHash('sha256').update(this.hmacKey).digest();
+        return { subjectId: tryDecrypt(legacy) };
+      } catch {
+        throw e;
+      }
+    }
+  }
+
+  private safeEqual(a: string, b: string): boolean {
+    const ba = Buffer.from(a, 'utf8');
+    const bb = Buffer.from(b, 'utf8');
+    if (ba.length !== bb.length) return false;
+    return timingSafeEqual(ba, bb);
+  }
+
+  private validateRequestReference(req: any): string {
+    if (!req.subjectRef || typeof req.subjectRef !== 'string') {
+      throw new ReferenceValidationError('referencia ausente');
+    }
+    let subjectId: string;
+    try {
+      subjectId = this.decryptSubject(req.subjectRef, req.subjectRefKeyVersion).subjectId;
+    } catch (e: any) {
+      const msg = String(e?.message ?? '');
+      if (msg.includes('criptografia indisponível')) {
+        throw new ReferenceValidationError('chave de criptografia indisponivel');
+      }
+      throw new ReferenceValidationError('falha ao decifrar referencia');
+    }
+    if (!subjectId) throw new ReferenceValidationError('referencia invalida');
+    let expected: string;
+    try {
+      expected = this.hmacSubject(req.subjectType, subjectId, req.subjectHashKeyVersion || undefined);
+    } catch {
+      throw new ReferenceValidationError('versao de chave hmac indisponivel');
+    }
+    if (!req.subjectHash || !this.safeEqual(expected, String(req.subjectHash))) {
+      throw new ReferenceValidationError('integridade do subjectHash invalida');
+    }
+    return subjectId;
+  }
+
+  private sanitizeValidationCode(code: string): string {
+    const allowed = new Set([
+      'referencia ausente',
+      'referencia invalida',
+      'falha ao decifrar referencia',
+      'chave de criptografia indisponivel',
+      'versao de chave hmac indisponivel',
+      'integridade do subjectHash invalida',
+    ]);
+    return allowed.has(code) ? code : 'falha de validacao da solicitacao';
+  }
+
+  private async recordValidationFailure(req: any, code: string, actorUserId: string) {
+    const safe = this.sanitizeValidationCode(code);
+    this.logger.warn(`Solicitação ${req.id}: validação de referência falhou (${safe}).`);
+    const updated = await this.prisma.deletionRequest.updateMany({
+      where: { id: req.id, status: { not: 'completed' } },
+      data: { status: 'failed', lastError: safe, processingToken: null, attempts: { increment: 1 } },
+    });
+    if (updated.count === 1) {
+      await this.audit.log({
+        orgId: req.orgId ?? null,
+        action: 'deletion.validation_failed',
+        resourceType: req.subjectType,
+        resourceId: req.id,
+        actorUserId,
+        actorType: 'user',
+        metadata: { deletionRequestId: req.id, error: safe },
+      });
+    }
+  }
+
+  async processRequest(actorUserId: string, id: string) {
+    const req = await this.prisma.deletionRequest.findUnique({ where: { id } });
+    if (!req) throw new NotFoundException('Solicitação não encontrada.');
+    const { subjectId } = await this.authorizeByRequest(actorUserId, req, { recordValidationFailure: true });
+    if (req.status === 'completed') return req;
+    if (!subjectId) throw new ForbiddenException('Reprocessamento indisponível: referência ausente.');
+    await this.processAttempt(id, req.subjectType, subjectId, req.orgId, actorUserId, req.subjectHash);
+    return this.prisma.deletionRequest.findUnique({ where: { id } }) as any;
+  }
+
+  private async authorizeByRequest(
+    actorUserId: string,
+    req: any,
+    options: { recordValidationFailure?: boolean } = {},
+  ): Promise<{ subjectId: string | null }> {
+    const globalAdmin = await this.isGlobalAdmin(actorUserId);
+    const isRequester = req.requesterUserId === actorUserId;
+    const reqOrgId = req.orgId ?? null;
+
+    if (req.subjectRef) {
+      let subjectId: string;
+      try {
+        subjectId = this.validateRequestReference(req);
+      } catch (e: any) {
+        const code = e instanceof ReferenceValidationError ? e.code : 'falha de validacao da solicitacao';
+        if (options.recordValidationFailure) {
+          await this.recordValidationFailure(req, code, actorUserId);
+        } else {
+          this.logger.warn(`Solicitação ${req.id}: validação de referência falhou (${this.sanitizeValidationCode(code)}).`);
+        }
+        throw new ForbiddenException('Não foi possível validar a solicitação de exclusão.');
+      }
+      await this.authorizeResource(actorUserId, reqOrgId, req.subjectType, subjectId, isRequester, globalAdmin, true);
+      return { subjectId };
+    }
+
+    // Sem subjectRef: não é possível reprocessar; autorização por metadados para consulta.
+    if (req.subjectType === 'user_memory') {
+      if (globalAdmin || isRequester) return { subjectId: null };
+      throw new ForbiddenException('Acesso negado.');
+    }
+    if (req.subjectType === 'org_memory' || req.subjectType === 'document') {
+      if (globalAdmin) return { subjectId: null };
+      if (!reqOrgId) throw new ForbiddenException('Acesso negado.');
+      await this.orgs.assertMembership(actorUserId, reqOrgId, 'ADMIN');
+      return { subjectId: null };
+    }
+    if (req.subjectType === 'conversation') {
+      if (globalAdmin || isRequester) return { subjectId: null };
+      if (reqOrgId) {
+        await this.orgs.assertMembership(actorUserId, reqOrgId, 'ADMIN');
+        return { subjectId: null };
+      }
+      throw new ForbiddenException('Acesso negado.');
+    }
+    throw new ForbiddenException('Tipo de sujeito não suportado.');
+  }
+
+  async getRequest(actorUserId: string, id: string) {
+    const req = await this.prisma.deletionRequest.findUnique({ where: { id } });
+    if (!req) throw new NotFoundException('Solicitação não encontrada.');
+    await this.authorizeByRequest(actorUserId, req);
+    return req;
+  }
+
+  async completeRequest(actorUserId: string, id: string) {
+    const req = await this.prisma.deletionRequest.findUnique({ where: { id } });
+    if (!req) throw new NotFoundException('Solicitação não encontrada.');
+    await this.authorizeByRequest(actorUserId, req);
+    if (req.status !== 'completed') throw new ForbiddenException('Solicitação não foi processada com sucesso.');
+    return req;
+  }
+
+  async listRequests(actorUserId: string, orgId?: string) {
+    const globalAdmin = await this.isGlobalAdmin(actorUserId);
+    if (orgId) {
+      if (!globalAdmin) {
+        await this.orgs.assertMembership(actorUserId, orgId, 'ADMIN');
+        return this.prisma.deletionRequest.findMany({
+          where: {
+            orgId,
+            OR: [{ subjectType: { not: 'user_memory' } }, { requesterUserId: actorUserId }],
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 200,
+        });
+      }
+      return this.prisma.deletionRequest.findMany({ where: { orgId }, orderBy: { createdAt: 'desc' }, take: 200 });
+    }
+    if (!globalAdmin) {
+      return this.prisma.deletionRequest.findMany({ where: { requesterUserId: actorUserId }, orderBy: { createdAt: 'desc' }, take: 200 });
+    }
+    return this.prisma.deletionRequest.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
   }
 
   private sanitizeError(msg?: string): string {
@@ -282,6 +576,14 @@ export class DeletionService {
     if (subjectType === 'user_memory') {
       const m = await this.prisma.userMemory.findUnique({ where: { id: subjectId }, select: { originOrgId: true } });
       return m?.originOrgId ?? null;
+    }
+    if (subjectType === 'conversation') {
+      const c = await this.prisma.conversation.findUnique({ where: { id: subjectId }, select: { orgId: true } });
+      return c?.orgId ?? null;
+    }
+    if (subjectType === 'document') {
+      const d = await this.prisma.document.findUnique({ where: { id: subjectId }, select: { orgId: true } });
+      return d?.orgId ?? null;
     }
     return null;
   }
@@ -343,72 +645,5 @@ export class DeletionService {
       if (d > 0 || ch > 0) throw new Error('Expurgo incompleto: registros relacionados permanecem.');
       return;
     }
-  }
-
-  async processRequest(actorUserId: string, id: string) {
-    const req = await this.prisma.deletionRequest.findUnique({ where: { id } });
-    if (!req) throw new NotFoundException('Solicitação não encontrada.');
-    if (req.status === 'completed') {
-      await this.authorizeByRequest(actorUserId, req);
-      return req;
-    }
-    await this.authorizeByRequest(actorUserId, req);
-    if (!req.subjectRef) throw new ForbiddenException('Reprocessamento indisponível: referência ausente.');
-    const version = req.subjectRefKeyVersion;
-    const { subjectId } = this.decryptSubject(req.subjectRef, version);
-    const hmacVersion = req.subjectHashKeyVersion || undefined;
-    const expectedHash = this.hmacSubject(req.subjectType, subjectId, hmacVersion);
-    if (expectedHash !== req.subjectHash) throw new ForbiddenException('Integridade inválida.');
-    // revalidate authorization against real resource + requester
-    await this.authorizeSubject(actorUserId, req.orgId, req.subjectType, subjectId);
-    await this.processAttempt(id, req.subjectType, subjectId, req.orgId, actorUserId, req.subjectHash);
-    return this.prisma.deletionRequest.findUnique({ where: { id } }) as any;
-  }
-
-  private async authorizeByRequest(actorUserId: string, req: any) {
-    if (req.orgId) {
-      const globalAdmin = await this.isGlobalAdmin(actorUserId);
-      if (!globalAdmin) await this.orgs.assertMembership(actorUserId, req.orgId, 'ADMIN');
-    } else {
-      if (!(await this.isGlobalAdmin(actorUserId))) {
-        // requester can process own
-        if (req.requesterUserId !== actorUserId) throw new ForbiddenException('Acesso negado.');
-        // for user_memory, validate ownership via subject if possible
-      }
-    }
-    // Revalidate resource-level ownership for user_memory when subjectRef available
-    if (req.subjectType === 'user_memory' && req.subjectRef) {
-      try {
-        const { subjectId } = this.decryptSubject(req.subjectRef, req.subjectRefKeyVersion);
-        const mem = await this.prisma.userMemory.findUnique({ where: { id: subjectId } });
-        if (mem && !await this.isGlobalAdmin(actorUserId)) {
-          if (mem.ownerUserId !== actorUserId && mem.ownerUserId !== req.requesterUserId) {
-            throw new ForbiddenException('Acesso negado.');
-          }
-        }
-      } catch {
-        // ignore decryption errors here; processAttempt will handle
-      }
-    }
-  }
-
-  async completeRequest(actorUserId: string, id: string) {
-    const req = await this.prisma.deletionRequest.findUnique({ where: { id } });
-    if (!req) throw new NotFoundException('Solicitação não encontrada.');
-    await this.authorizeByRequest(actorUserId, req);
-    if (req.status !== 'completed') throw new ForbiddenException('Solicitação não foi processada com sucesso.');
-    return req;
-  }
-
-  async listRequests(actorUserId: string, orgId?: string) {
-    const globalAdmin = await this.isGlobalAdmin(actorUserId);
-    if (orgId) {
-      if (!globalAdmin) await this.orgs.assertMembership(actorUserId, orgId, 'ADMIN');
-      return this.prisma.deletionRequest.findMany({ where: { orgId }, orderBy: { createdAt: 'desc' }, take: 200 });
-    }
-    if (!globalAdmin) {
-      return this.prisma.deletionRequest.findMany({ where: { requesterUserId: actorUserId }, orderBy: { createdAt: 'desc' }, take: 200 });
-    }
-    return this.prisma.deletionRequest.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
   }
 }

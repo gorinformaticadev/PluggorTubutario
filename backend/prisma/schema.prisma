@@ -354,6 +354,7 @@ model DeletionRequest {
   lastError            String?
   createdAt            DateTime @default(now())
   processingStartedAt   DateTime?
+  processingToken      String?
   completedAt          DateTime?
   requester            User     @relation(fields: [requesterUserId], references: [id], onDelete: Cascade)
   org                  Organization? @relation(fields: [orgId], references: [id], onDelete: SetNull)
@@ -365,7 +366,7 @@ model DeletionRequest {
 
 model DeletionTombstone {
   id          String   @id @default(cuid())
-  deletionRequestId String?
+  deletionRequestId String? @unique
   subjectType String
   subjectHash String
   keyVersion  String
