@@ -1,4 +1,4 @@
-import { Injectable, Logger, ForbiddenException, NotFoundException, ConflictException } from '@nestjs/common';
+import { Injectable, Logger, ForbiddenException, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrganizationsService } from '../organizations/organizations.service';
 import { AuditService } from '../audit/audit.service';
@@ -244,6 +244,19 @@ export class DeletionService {
   }
 
   async requestDeletion(actorUserId: string, orgId: string | null, subjectType: string, subjectId: string, reason?: string) {
+    const allowedTypes = ['user_memory', 'org_memory', 'conversation', 'document'];
+    if (typeof subjectType !== 'string' || !allowedTypes.includes(subjectType)) {
+      throw new BadRequestException('Tipo de sujeito inválido.');
+    }
+    if (typeof subjectId !== 'string' || !subjectId.trim() || subjectId.length > 200) {
+      throw new BadRequestException('Identificador do sujeito inválido.');
+    }
+    if (orgId !== null && orgId !== undefined && (typeof orgId !== 'string' || orgId.length > 100)) {
+      throw new BadRequestException('orgId inválido.');
+    }
+    if (reason !== undefined && reason !== null && (typeof reason !== 'string' || reason.length > 1000)) {
+      throw new BadRequestException('Motivo inválido ou muito longo.');
+    }
     // Escopo efetivo: usa o orgId informado (validado contra o recurso real) ou infere do recurso.
     const effectiveOrgId = orgId ?? (await this.inferOrgId(subjectType, subjectId));
     await this.authorizeSubject(actorUserId, effectiveOrgId, subjectType, subjectId);

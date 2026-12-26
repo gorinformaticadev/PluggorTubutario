@@ -1,4 +1,4 @@
-import { Injectable, ForbiddenException, NotFoundException, Inject, forwardRef } from '@nestjs/common';
+import { BadRequestException, Injectable, ForbiddenException, NotFoundException, Inject, forwardRef } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 
@@ -21,7 +21,13 @@ export class OrganizationsService {
   async createOrganization(actorUserId: string, name: string, slug: string) {
     const role = await this.getUserRole(actorUserId);
     if (!this.isGlobalAdmin(role)) throw new ForbiddenException('Apenas administrador global pode criar organizações.');
-    const org = await this.prisma.organization.create({ data: { name, slug } });
+    if (typeof name !== 'string' || !name.trim() || name.length > 120) {
+      throw new BadRequestException('Nome da organização inválido.');
+    }
+    if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{1,60}$/.test(slug)) {
+      throw new BadRequestException('Slug da organização inválido.');
+    }
+    const org = await this.prisma.organization.create({ data: { name: name.trim(), slug } });
     await this.audit.log({ orgId: org.id, action: 'organization.create', resourceType: 'Organization', resourceId: org.id, actorUserId, actorType: 'admin' });
     return org;
   }
@@ -41,6 +47,9 @@ export class OrganizationsService {
   }
 
   async addMembership(actorUserId: string, targetUserId: string, orgId: string, role: OrgRole = 'USER') {
+    if (role !== 'USER' && role !== 'ADMIN') {
+      throw new BadRequestException('Papel de membership inválido.');
+    }
     const actorRole = await this.getUserRole(actorUserId);
     const globalAdmin = this.isGlobalAdmin(actorRole);
     if (!globalAdmin) {

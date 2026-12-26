@@ -15,6 +15,7 @@ import type { RequestLike } from '../auth/auth.types';
 import { ChatTurn, RagService } from '../rag/rag.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrganizationsService } from '../organizations/organizations.service';
+import { PrivacyService } from '../privacy/privacy.service';
 
 const NO_CONTEXT_REPLY =
   'Não encontrei informações sobre isso na base de conhecimento cadastrada. ' +
@@ -44,6 +45,7 @@ export class ChatController {
     private readonly rag: RagService,
     private readonly prisma: PrismaService,
     private readonly orgs: OrganizationsService,
+    private readonly privacy: PrivacyService,
   ) {}
 
   @Post()
@@ -52,6 +54,9 @@ export class ChatController {
     if (!userId) {
       throw new UnauthorizedException('Não autenticado.');
     }
+
+    // Privacy Guard: mascara dados sensiveis antes de buscar, enviar ao modelo e persistir.
+    const safeMessage = this.privacy.mask(dto.message).masked;
 
     // 1. Resolver conversa existente, se informada.
     let conversationId: string | undefined;
@@ -95,7 +100,7 @@ export class ChatController {
         effectiveOrgId = null;
       }
       const conv = await this.prisma.conversation.create({
-        data: { userId, title: dto.message.slice(0, 60), orgId: effectiveOrgId ?? undefined },
+        data: { userId, title: safeMessage.slice(0, 60), orgId: effectiveOrgId ?? undefined },
       });
       conversationId = conv.id;
     }
@@ -112,10 +117,11 @@ export class ChatController {
       orgIds = [effectiveOrgId];
     }
 
-    const context = await this.rag.search(dto.message, 2, history, { orgIds, orgId: effectiveOrgId ?? undefined });
-    const reply = context.length === 0
+    const context = await this.rag.search(safeMessage, 2, history, { orgIds, orgId: effectiveOrgId ?? undefined });
+    const rawReply = context.length === 0
       ? NO_CONTEXT_REPLY
-      : await this.rag.generate(dto.message, context, history);
+      : await this.rag.generate(safeMessage, context, history);
+    const reply = this.privacy.mask(rawReply).masked;
     const sources = context.map((c) => ({
       title: c.documentTitle,
       url: c.source,
@@ -126,7 +132,7 @@ export class ChatController {
       try {
         await this.prisma.message.createMany({
           data: [
-            { conversationId, role: 'user', content: dto.message },
+            { conversationId, role: 'user', content: safeMessage },
             {
               conversationId,
               role: 'assistant',

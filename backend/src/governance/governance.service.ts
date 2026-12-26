@@ -1,4 +1,4 @@
-import { Injectable, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrganizationsService } from '../organizations/organizations.service';
 import { AuditService } from '../audit/audit.service';
@@ -43,6 +43,8 @@ export class GovernanceService {
 
   async createDraft(userId: string, orgId: string | null, data: { title: string; content: string }) {
     if (!data?.title?.trim() || !data?.content?.trim()) throw new ForbiddenException('Título e conteúdo são obrigatórios.');
+    if (typeof data.title !== 'string' || data.title.length > 200) throw new BadRequestException('Título excede 200 caracteres.');
+    if (typeof data.content !== 'string' || data.content.length > 200000) throw new BadRequestException('Conteúdo excede 200000 caracteres.');
     if (orgId) {
       await this.orgs.assertMembership(userId, orgId, 'USER');
     } else {
@@ -165,12 +167,9 @@ export class GovernanceService {
       const memberships = await this.prisma.membership.findMany({ where: { userId, active: true }, select: { orgId: true } });
       const orgIds = memberships.map((m) => m.orgId);
       where.OR = [{ orgId: null }, { orgId: { in: orgIds } }];
-      // não-admin só vê publicado/aprovado no escopo global
-      if (!status) {
-        where.status = { in: ['approved', 'published'] };
-      }
     }
     if (!globalAdmin) {
+      // Somente ADMIN da organizacao explicita pode ver rascunhos/pendentes/rejeitados.
       let canSeeDrafts = false;
       if (orgId) {
         try {
@@ -181,6 +180,9 @@ export class GovernanceService {
         }
       }
       if (!canSeeDrafts) {
+        if (status && !['approved', 'published'].includes(status)) {
+          return [];
+        }
         where.status = { in: ['approved', 'published'] };
       }
     }

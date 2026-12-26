@@ -21,19 +21,12 @@ export class AuditController {
       if (!q.orgId) throw new ForbiddenException('orgId obrigatório para não-administradores globais.');
       await this.orgs.assertMembership(user.id, q.orgId, 'ADMIN');
     }
-    if (user.role === 'SUPER_ADMIN') {
-      return this.audit.listEvents({
-        orgId: q.orgId,
-        resourceType: q.resourceType,
-        resourceId: q.resourceId,
-        limit: q.limit ? Number(q.limit) : undefined,
-      });
-    }
+    const parsedLimit = q.limit !== undefined ? Number.parseInt(String(q.limit), 10) : NaN;
     return this.audit.listEvents({
       orgId: q.orgId,
       resourceType: q.resourceType,
       resourceId: q.resourceId,
-      limit: q.limit ? Number(q.limit) : undefined,
+      limit: Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : undefined,
     });
   }
 }

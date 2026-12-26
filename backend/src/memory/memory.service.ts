@@ -1,4 +1,4 @@
-import { Injectable, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrganizationsService } from '../organizations/organizations.service';
 import { AuditService } from '../audit/audit.service';
@@ -14,6 +14,28 @@ export class MemoryService {
     private readonly audit: AuditService,
   ) {}
 
+  private static readonly MEMORY_KINDS = ['episodic', 'semantic'];
+  private static readonly SENSITIVITIES = ['normal', 'sensitive', 'restricted'];
+
+  private validateText(value: unknown, field: string, maxLength: number, required = false): string | undefined {
+    if (value === undefined || value === null) {
+      if (required) throw new BadRequestException(`${field} é obrigatório.`);
+      return undefined;
+    }
+    if (typeof value !== 'string') throw new BadRequestException(`${field} inválido.`);
+    if (required && !value.trim()) throw new BadRequestException(`${field} é obrigatório.`);
+    if (value.length > maxLength) throw new BadRequestException(`${field} excede ${maxLength} caracteres.`);
+    return value;
+  }
+
+  private validateScore(value: unknown, field: string): number | undefined {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+      throw new BadRequestException(`${field} deve ser um número entre 0 e 1.`);
+    }
+    return value;
+  }
+
   // ---- Memória pessoal (USER_PRIVATE) ----
 
   async createUserMemory(ownerUserId: string, data: {
@@ -21,6 +43,35 @@ export class MemoryService {
     canonicalKey?: string; confidence?: number; importance?: number; sensitivity?: string;
     originOrgId?: string; sourceConversationId?: string;
   }) {
+    const content = this.validateText(data?.content, 'content', 50000, true) as string;
+    if (data?.kind !== undefined && !MemoryService.MEMORY_KINDS.includes(data.kind)) {
+      throw new BadRequestException('kind inválido.');
+    }
+    if (data?.sensitivity !== undefined && !MemoryService.SENSITIVITIES.includes(data.sensitivity)) {
+      throw new BadRequestException('sensitivity inválido.');
+    }
+    const title = this.validateText(data?.title, 'title', 200);
+    const category = this.validateText(data?.category, 'category', 100);
+    const canonicalKey = this.validateText(data?.canonicalKey, 'canonicalKey', 200);
+    const sourceConversationId = this.validateText(data?.sourceConversationId, 'sourceConversationId', 100);
+    const originOrgId = this.validateText(data?.originOrgId, 'originOrgId', 100) ?? null;
+    const confidence = this.validateScore(data?.confidence, 'confidence');
+    const importance = this.validateScore(data?.importance, 'importance');
+    if (originOrgId) {
+      // Memória pessoal só pode declarar origem em organização da qual o dono é membro ativo.
+      await this.orgs.assertMembership(ownerUserId, originOrgId, 'USER');
+    }
+    data = {
+      ...data,
+      content,
+      title,
+      category,
+      canonicalKey,
+      originOrgId: originOrgId ?? undefined,
+      sourceConversationId,
+      confidence,
+      importance,
+    };
     return this.prisma.$transaction(async (tx) => {
       const mem = await tx.userMemory.create({
         data: {
@@ -75,6 +126,12 @@ export class MemoryService {
   }
 
   async updateUserMemory(ownerUserId: string, id: string, data: { content?: string; title?: string; category?: string; importance?: number; confidence?: number }) {
+    const contentPatch = this.validateText(data?.content, 'content', 50000);
+    const titlePatch = this.validateText(data?.title, 'title', 200);
+    const categoryPatch = this.validateText(data?.category, 'category', 100);
+    const importance = this.validateScore(data?.importance, 'importance');
+    const confidence = this.validateScore(data?.confidence, 'confidence');
+    data = { ...data, content: contentPatch, title: titlePatch, category: categoryPatch, importance, confidence };
     return this.prisma.$transaction(async (tx) => {
       const mem = await tx.userMemory.findUnique({ where: { id } });
       if (!mem || mem.ownerUserId !== ownerUserId || mem.deletedAt) throw new NotFoundException('Memória não encontrada.');
@@ -127,16 +184,18 @@ export class MemoryService {
   // ---- Memória organizacional (ORGANIZATION) ----
 
   async createOrgMemory(userId: string, orgId: string, data: { title?: string; content: string }) {
+    const content = this.validateText(data?.content, 'content', 50000, true) as string;
+    const title = this.validateText(data?.title, 'title', 200);
     await this.orgs.assertMembership(userId, orgId, 'USER');
     return this.prisma.$transaction(async (tx) => {
       const mem = await tx.organizationMemory.create({
-        data: { orgId, createdByUserId: userId, title: data.title ?? null, content: data.content },
+        data: { orgId, createdByUserId: userId, title: title ?? null, content },
       });
       const version = await tx.memoryVersion.create({
         data: {
           memoryId: mem.id,
           version: 1,
-          content: data.content,
+          content,
           changeType: 'create',
           actorType: 'user',
           ownerUserId: userId,
@@ -162,6 +221,9 @@ export class MemoryService {
   }
 
   async updateOrgMemory(userId: string, orgId: string, id: string, data: { content?: string; title?: string }) {
+    const contentPatch = this.validateText(data?.content, 'content', 50000);
+    const titlePatch = this.validateText(data?.title, 'title', 200);
+    data = { ...data, content: contentPatch, title: titlePatch };
     await this.orgs.assertMembership(userId, orgId, 'USER');
     return this.prisma.$transaction(async (tx) => {
       const mem = await tx.organizationMemory.findUnique({ where: { id } });

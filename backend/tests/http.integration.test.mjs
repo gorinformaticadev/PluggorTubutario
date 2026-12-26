@@ -767,6 +767,62 @@ test('HTTP exclusão: usuário sem autorização não reprocessa solicitação a
   }
 });
 
+// ===================== SEGURANÇA / ISOLAMENTO (ETAPA 06) =====================
+
+test('HTTP 06: chat aplica Privacy Guard antes de enviar ao modelo e persistir', async () => {
+  const { cookie } = await login(USERA_PHONE);
+  const r = await req('POST', '/chat', cookie, { message: 'Meu CPF e 123.456.789-09 e email teste@exemplo.com' });
+  assert.ok(r.ok);
+  const data = await r.json();
+  assert.ok(data.conversationId);
+  const messages = await prisma.message.findMany({ where: { conversationId: data.conversationId } });
+  const userMsg = messages.find((m) => m.role === 'user');
+  assert.ok(userMsg, 'mensagem do usuário deve existir');
+  assert.ok(!userMsg.content.includes('123.456.789-09'), 'CPF não deve ser persistido em claro');
+  assert.ok(!userMsg.content.includes('teste@exemplo.com'), 'email não deve ser persistido em claro');
+  assert.ok(userMsg.content.includes('***.***.***-**'));
+});
+
+test('HTTP 06: memória pessoal rejeita originOrgId sem membership ativa do dono', async () => {
+  const { cookie } = await login(USERA_PHONE);
+  const r = await req('POST', '/memory/user', cookie, { content: 'memoria sem vinculo', originOrgId: seeded.org1.id });
+  // userA tem membership na org1; usa um id inexistente para garantir rejeição
+  const r2 = await req('POST', '/memory/user', cookie, { content: 'memoria sem vinculo', originOrgId: 'org-sem-membership' });
+  assert.equal(r2.status, 403);
+  assert.ok(r.ok);
+});
+
+test('HTTP 06: usuário comum não lista rascunhos globais nem de outra organização pela governança', async () => {
+  const { cookie: adminCookie } = await login(ADMIN_PHONE);
+  const { cookie: userCookie } = await login(USERA_PHONE);
+  const adminOrgCookie = (await login(USERB_PHONE)).cookie;
+  const globalDraft = await req('POST', '/governance/draft', adminCookie, { orgId: null, title: 'DraftGlobal06', content: 'segredo global' });
+  assert.equal(globalDraft.status, 201);
+  const globalId = (await globalDraft.json()).id;
+  const orgDraftId = await createOrgDraft(seeded.org2.id, adminOrgCookie, 'DraftOrg06');
+
+  const listUser = await req('GET', '/governance/list?status=draft', userCookie);
+  assert.equal(listUser.status, 200);
+  const rowsUser = await listUser.json();
+  assert.ok(Array.isArray(rowsUser));
+  assert.ok(!rowsUser.some((k) => k.id === globalId), 'rascunho global não pode vazar');
+  assert.ok(!rowsUser.some((k) => k.id === orgDraftId), 'rascunho de org sem ADMIN não pode vazar');
+  const listNoStatus = await (await req('GET', '/governance/list', userCookie)).json();
+  assert.ok(!listNoStatus.some((k) => k.id === globalId));
+  assert.ok(!listNoStatus.some((k) => k.id === orgDraftId));
+});
+
+test('HTTP 06: membership rejeita papel inválido e exclusão rejeita entrada inválida', async () => {
+  const { cookie: adminCookie } = await login(ADMIN_PHONE);
+  const { cookie: userCookie } = await login(USERA_PHONE);
+  const badRole = await req('POST', `/organizations/${seeded.org1.id}/members`, adminCookie, { userId: seeded.userD.id, role: 'SUPER_ADMIN' });
+  assert.equal(badRole.status, 400);
+  const badType = await req('POST', '/deletion/request', userCookie, { subjectType: 'user', subjectId: 'x' });
+  assert.equal(badType.status, 400);
+  const badReason = await req('POST', '/deletion/request', userCookie, { subjectType: 'user_memory', subjectId: 'x', reason: 'r'.repeat(2000) });
+  assert.equal(badReason.status, 400);
+});
+
 // ===================== AUTORIZAÇÃO NA EXCLUSÃO (ETAPA 05.5.1) =====================
 
 test('HTTP exclusão 05.5.1: ator não autorizado com subjectRef inválido não altera status, attempts, processingToken nem gera auditoria', async () => {
