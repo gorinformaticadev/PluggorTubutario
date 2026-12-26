@@ -272,8 +272,8 @@ export class DeletionService {
     try {
       await this.processAttempt(req.id, subjectType, subjectId, effectiveOrgId, actorUserId, subjectHash);
     } catch (e: any) {
-      if (e instanceof ForbiddenException) {
-        // Erro de autorização não é falha de processamento: não alterar o estado.
+      if (this.isControlFlowError(e)) {
+        // Erro de autorização/controle não é falha técnica de processamento.
         throw e;
       }
       this.logger.warn(`Solicitação ${req.id}: processamento inicial não concluído (${this.sanitizeError(e?.message)}).`);
@@ -284,12 +284,82 @@ export class DeletionService {
     return this.present(persisted);
   }
 
+  private isControlFlowError(e: any): boolean {
+    return (
+      e instanceof ForbiddenException ||
+      e instanceof NotFoundException ||
+      e instanceof ConflictException
+    );
+  }
+
+  /**
+   * Persiste falha técnica anterior ao claim de forma condicional.
+   * Espelha as condições de elegibilidade do claim: nunca altera solicitação
+   * em processing ativo de outra execução nem completed.
+   * Se o próprio banco impedir a persistência, apenas registra log; a
+   * recuperação ocorre por retry/lease (limitação documentada).
+   */
+  private async recordPreClaimFailure(requestId: string, error: unknown, actorUserId?: string): Promise<boolean> {
+    const msg = this.sanitizeError(error instanceof Error ? error.message : String(error));
+    this.logger.warn(`Solicitação ${requestId}: falha técnica antes do claim (${msg}).`);
+    const threshold = new Date(Date.now() - ABANDONED_MS);
+    let updatedCount = 0;
+    try {
+      const updated = await this.prisma.deletionRequest.updateMany({
+        where: {
+          id: requestId,
+          OR: [
+            { status: 'pending' },
+            { status: 'failed' },
+            { status: 'processing', processingStartedAt: { lt: threshold } },
+            { status: 'processing', processingStartedAt: null },
+          ],
+        },
+        data: { status: 'failed', lastError: msg, processingToken: null, processingStartedAt: null },
+      });
+      updatedCount = updated.count;
+    } catch (persistErr: any) {
+      this.logger.error(
+        `Solicitação ${requestId}: não foi possível persistir falha pré-claim (${this.sanitizeError(persistErr?.message)}). Recuperação ocorrerá por retry/lease.`,
+      );
+      return false;
+    }
+    if (updatedCount === 1) {
+      let meta: { orgId: string | null; subjectType: string } = { orgId: null, subjectType: 'DeletionRequest' };
+      try {
+        const current = await this.prisma.deletionRequest.findUnique({
+          where: { id: requestId },
+          select: { orgId: true, subjectType: true },
+        });
+        if (current) meta = { orgId: current.orgId ?? null, subjectType: current.subjectType };
+      } catch (readErr: any) {
+        this.logger.warn(`Solicitação ${requestId}: metadados indisponíveis para auditoria pré-claim (${this.sanitizeError(readErr?.message)}).`);
+      }
+      try {
+        await this.audit.log({
+          orgId: meta.orgId,
+          action: 'deletion.failed',
+          resourceType: meta.subjectType,
+          resourceId: requestId,
+          actorUserId: actorUserId ?? null,
+          actorType: 'system',
+          metadata: { deletionRequestId: requestId, stage: 'pre_claim', error: msg },
+        });
+      } catch (auditErr: any) {
+        this.logger.warn(`Solicitação ${requestId}: auditoria pré-claim não registrada (${this.sanitizeError(auditErr?.message)}).`);
+      }
+      return true;
+    }
+    return false;
+  }
+
   private async releaseClaim(
     requestId: string,
     token: string,
     previousStatus: string,
     previousLastError: string | null,
   ) {
+    // Condicional ao token: nunca altera execução concorrente.
     await this.prisma.deletionRequest.updateMany({
       where: { id: requestId, status: 'processing', processingToken: token },
       data: {
@@ -334,23 +404,40 @@ export class DeletionService {
     actorUserId: string,
     expectedHash?: string,
   ) {
-    const req = await this.prisma.deletionRequest.findUnique({ where: { id: requestId } });
-    if (!req) throw new NotFoundException('Solicitação não encontrada.');
-    if (req.status === 'completed') return;
-    if (expectedHash && req.subjectHash !== expectedHash) throw new ForbiddenException('Integridade inválida.');
+    // ---- Fase 1: antes do claim (busca, integridade e autorização) ----
+    let req: any;
+    try {
+      req = await this.prisma.deletionRequest.findUnique({ where: { id: requestId } });
+      if (!req) throw new NotFoundException('Solicitação não encontrada.');
+      if (req.status === 'completed') return;
+      if (expectedHash && req.subjectHash !== expectedHash) throw new ForbiddenException('Integridade inválida.');
 
-    // Autorização preliminar + revalidação sobre o recurso real antes do claim.
-    const initial = await this.authorizeByRequest(actorUserId, req, { recordValidationFailure: false });
-    if (!initial.subjectId || initial.subjectId !== subjectId) {
-      throw new ForbiddenException('Integridade inválida.');
+      // Autorização preliminar + revalidação sobre o recurso real antes do claim.
+      const initial = await this.authorizeByRequest(actorUserId, req, { recordValidationFailure: false });
+      if (!initial.subjectId || initial.subjectId !== subjectId) {
+        throw new ForbiddenException('Integridade inválida.');
+      }
+    } catch (e: any) {
+      if (this.isControlFlowError(e)) throw e;
+      await this.recordPreClaimFailure(requestId, e, actorUserId);
+      throw e;
     }
 
-    const token = await this.claim(requestId);
+    // ---- Fase 2: aquisição do claim (updateMany atômico) ----
+    let token: string | null;
+    try {
+      token = await this.claim(requestId);
+    } catch (e: any) {
+      if (this.isControlFlowError(e)) throw e;
+      await this.recordPreClaimFailure(requestId, e, actorUserId);
+      throw e;
+    }
     if (!token) throw new ConflictException('Solicitação não disponível para processamento.');
 
     const previousStatus = req.status === 'failed' ? 'failed' : 'pending';
     const previousLastError = req.lastError ?? null;
 
+    // ---- Fase 3: expurgo transacional (o claim está dentro do try/catch) ----
     try {
       await this.prisma.$transaction(async (tx) => {
         // Confirma o lease e renova o timestamp dentro da transação de expurgo.
@@ -401,7 +488,13 @@ export class DeletionService {
     } catch (e: any) {
       if (e instanceof ForbiddenException) {
         // Erro de autorização não é convertido em falha de processamento.
-        await this.releaseClaim(requestId, token, previousStatus, previousLastError);
+        try {
+          await this.releaseClaim(requestId, token, previousStatus, previousLastError);
+        } catch (releaseErr: any) {
+          this.logger.error(
+            `Solicitação ${requestId}: não foi possível restaurar claim (${this.sanitizeError(releaseErr?.message)}). Recuperação ocorrerá por retry/lease.`,
+          );
+        }
         throw e;
       }
       if (e instanceof ConflictException) {
@@ -410,11 +503,20 @@ export class DeletionService {
         throw e;
       }
       const msg = this.sanitizeError(e?.message);
-      const failed = await this.prisma.deletionRequest.updateMany({
-        where: { id: requestId, status: 'processing', processingToken: token },
-        data: { status: 'failed', lastError: msg, processingToken: null },
-      });
-      if (failed.count === 1) {
+      let failedCount = 0;
+      try {
+        const failed = await this.prisma.deletionRequest.updateMany({
+          where: { id: requestId, status: 'processing', processingToken: token },
+          data: { status: 'failed', lastError: msg, processingToken: null },
+        });
+        failedCount = failed.count;
+      } catch (persistErr: any) {
+        this.logger.error(
+          `Solicitação ${requestId}: não foi possível persistir falha pós-claim (${this.sanitizeError(persistErr?.message)}). Recuperação ocorrerá por retry/lease.`,
+        );
+        throw e;
+      }
+      if (failedCount === 1) {
         try {
           await this.audit.log({
             orgId,
@@ -539,9 +641,24 @@ export class DeletionService {
   }
 
   async processRequest(actorUserId: string, id: string) {
-    const req = await this.prisma.deletionRequest.findUnique({ where: { id } });
+    let req: any;
+    try {
+      req = await this.prisma.deletionRequest.findUnique({ where: { id } });
+    } catch (e: any) {
+      if (this.isControlFlowError(e)) throw e;
+      await this.recordPreClaimFailure(id, e, actorUserId);
+      throw e;
+    }
     if (!req) throw new NotFoundException('Solicitação não encontrada.');
-    const { subjectId } = await this.authorizeByRequest(actorUserId, req, { recordValidationFailure: true });
+    let auth: { subjectId: string | null };
+    try {
+      auth = await this.authorizeByRequest(actorUserId, req, { recordValidationFailure: true });
+    } catch (e: any) {
+      if (this.isControlFlowError(e)) throw e;
+      await this.recordPreClaimFailure(id, e, actorUserId);
+      throw e;
+    }
+    const { subjectId } = auth;
     if (req.status === 'completed') return this.present(req);
     if (!subjectId) throw new ForbiddenException('Reprocessamento indisponível: referência ausente.');
     await this.processAttempt(id, req.subjectType, subjectId, req.orgId, actorUserId, req.subjectHash);
