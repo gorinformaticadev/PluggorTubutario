@@ -37,6 +37,12 @@ export default function AppHeader({
           <Link className={linkClass('/atualizacoes')} href="/atualizacoes">
             Atualizações
           </Link>
+          <Link className={linkClass('/governanca')} href="/governanca">
+            Governança
+          </Link>
+          <Link className={linkClass('/auditoria')} href="/auditoria">
+            Auditoria
+          </Link>
           {isAdmin ? (
             <Link className={linkClass('/usuarios')} href="/usuarios">
               Usuários

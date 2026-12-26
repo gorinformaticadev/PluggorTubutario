@@ -5,6 +5,7 @@ import RobotMascot from './RobotMascot';
 
 type Source = { title: string; url?: string | null; score: number };
 type Message = { role: 'user' | 'assistant'; content: string; sources?: Source[] };
+type OrgOption = { id: string; name: string };
 
 export default function ChatSidebar({
   open,
@@ -17,7 +18,26 @@ export default function ChatSidebar({
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [conversationId, setConversationId] = useState<string | undefined>(undefined);
+  const [orgs, setOrgs] = useState<OrgOption[]>([]);
+  const [orgId, setOrgId] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/organizations', { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data: any) => {
+        if (!active || !Array.isArray(data)) return;
+        const normalized: OrgOption[] = data.map((entry: any) =>
+          entry?.org ? { id: entry.org.id, name: entry.org.name } : { id: entry.id, name: entry.name },
+        );
+        setOrgs(normalized);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (open) {
@@ -50,7 +70,7 @@ export default function ChatSidebar({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ message: text, conversationId }),
+        body: JSON.stringify({ message: text, conversationId, ...(conversationId ? {} : orgId ? { orgId } : {}) }),
       });
 
       let data: {
@@ -104,6 +124,15 @@ export default function ChatSidebar({
     setLoading(false);
   }
 
+  function changeOrg(nextOrgId: string) {
+    if (loading) return;
+    setOrgId(nextOrgId);
+    // Trocar a organização inicia uma nova conversa: não mantém contexto da organização anterior.
+    setMessages([]);
+    setConversationId(undefined);
+    setInput('');
+  }
+
   return (
     <>
       <div
@@ -147,6 +176,25 @@ export default function ChatSidebar({
             </button>
           </div>
         </header>
+
+        {orgs.length > 0 ? (
+          <div style={{ padding: '8px 16px' }}>
+            <select
+              value={orgId}
+              onChange={(e) => changeOrg(e.target.value)}
+              disabled={loading}
+              aria-label="Organização do chat"
+              style={{ width: '100%' }}
+            >
+              <option value="">Sem organização (documentos globais)</option>
+              {orgs.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
 
         <div className="chat-drawer-body">
           {messages.length === 0 && !loading ? (
