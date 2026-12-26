@@ -125,3 +125,76 @@ Resultado: **50/50 passando**.
 - Branch: `audit/tributai`.
 - Commit da Etapa 05.5 com push normal (sem force push).
 - `main` inalterada; sem merge; sem deploy.
+
+## 8. Etapa 05.5.1 — correção final de autorização na exclusão (2026-12-26)
+
+- **HEAD base:** `31972b8d62dbbc96304005b59309271c5ca605a8`
+- **HEAD da Etapa 05.5.1:** commit desta etapa na branch `audit/tributai` (verificar com `git rev-parse HEAD`)
+- **`main` de referência:** `51937986bb03b799473b274d57a99ce3a0878182` (inalterada)
+
+### 8.1 Correções
+
+1. **Autorização preliminar antes de validar referência criptográfica** (`deletion.service.ts`)
+   - `authorizeByRequest` executa primeiro `authorizeRequestMetadata` por tipo real de recurso e só depois valida `subjectRef`, descriptografia e HMAC.
+   - `user_memory`: requester ou `SUPER_ADMIN` (ADMIN de organização negado).
+   - `org_memory`/`document`: ADMIN da organização correspondente ou `SUPER_ADMIN`.
+   - `conversation`: proprietário/requester ou ADMIN da organização correspondente ou `SUPER_ADMIN`.
+   - Ator não autorizado recebe 403 sem alterar status, attempts, processingToken, lastError e sem gerar auditoria `deletion.validation_failed`.
+   - O proprietário legítimo recebe erro controlado e sanitizado (`Não foi possível validar a solicitação de exclusão.`); falha criptográfica registra `lastError` sanitizado e auditoria.
+   - Respostas de `requestDeletion`, `processRequest`, `getRequest`, `completeRequest` e `listRequests` não expõem `subjectRef`, `subjectHash` nem versões de chave.
+
+2. **Revalidação dentro da transação de expurgo**
+   - `authorizeResource`, `authorizeMissingResource`, `authorizeSubject` e `authorizeByRequest` aceitam cliente Prisma transacional (padrão `PrismaService`).
+   - No processamento: claim → transação → confirmação do `processingToken` → releitura da solicitação → revalidação de autorização e membership com `tx` → confirmação de escopo/ownership do recurso real → purge → verifyPurged → tombstone → completed → auditoria, tudo na mesma transação.
+   - `org_memory`/`document` exigem escopo declarado coincidente com o `orgId` real e membership ADMIN atual via `tx`; `conversation` preserva proprietário, ADMIN da org e `SUPER_ADMIN`; `user_memory` permanece baseada em `ownerUserId` (ADMIN de org não exclui memória pessoal de terceiro).
+   - Em `requestDeletion`, o `orgId` efetivo é inferido do recurso antes da autorização inicial, mantendo a validação contra o recurso real.
+
+3. **Falhas e transições coerentes em `requestDeletion`/`processAttempt`**
+   - Falha antes do claim (autorização/referência) não altera estado de outra execução; erros `ForbiddenException` não são convertidos em falha de processamento.
+   - Erro de autorização detectado dentro da transação restaura o estado anterior (status/attempts/token/lastError) via `releaseClaim` condicionado ao token.
+   - Conflito de lease (409) não altera estado de outra execução.
+   - Falha em purge, tombstone, conclusão ou auditoria faz rollback da transação, marca `failed` com `lastError` sanitizado somente se o token ainda pertence à execução, registra auditoria `deletion.failed` quando possível e permite retry.
+   - Falha da própria auditoria de falha é registrada em log sem esconder o erro original; estado `failed` permanece coerente.
+   - `recordValidationFailure` não sobrescreve solicitações `completed` ou em `processing` de outra execução.
+   - Removido catch vazio em `requestDeletion`.
+
+4. **Garantias reais em SQLite/Prisma documentadas**
+   - Validação executada em SQLite (arquivo único): escritas serializadas e transação interativa Prisma com rollback atômico; commits de revogação de membership anteriores à transação são observados; falhas de autorização no meio do processamento foram exercitadas com trigger/barreira controlada.
+   - Em banco remoto/múltiplas instâncias, a garantia de leitura consistente de membership e concorrência depende do isolamento/locking do banco; não foi testada multi-instância.
+
+### 8.2 Arquivos alterados
+
+- `backend/src/deletion/deletion.service.ts`
+- `backend/tests/http.integration.test.mjs` (3 novos testes HTTP + retry de rede para reset transitório de keep-alive)
+- `backend/tests/stage055.unit.test.mjs` (ajuste das asserções para campos não expostos)
+- `backend/tests/stage0551.unit.test.mjs` (novo: 10 testes de autorização, concorrência e falhas)
+- `relatorios/tributai/05-implementacao-final.md`
+
+Sem alteração de schema ou novas migrações nesta etapa.
+
+### 8.3 Testes executados e resultados reais
+
+- `npx prisma generate`: OK (Prisma Client 6.19.3).
+- `prisma migrate deploy` em banco novo SQLite: OK, 12 migrações aplicadas.
+- `prisma migrate deploy` em cópia do banco existente `.dev/tributai.db`: OK, migrações `20261227000000` e `20261228000000` aplicadas.
+- TypeScript + build backend (`tsc -p tsconfig.json`): OK.
+- `npm test` em `backend/`: **63/63 passando**.
+  - `tests/http.integration.test.mjs`: **34/34** (inclui 3 novos: ator não autorizado com `subjectRef` inválido sem alteração de estado/auditoria; ator não autorizado com versão de chave ausente; respostas sem `subjectRef`/`subjectHash`/versões; proprietário com erro controlado; SUPER_ADMIN fail-closed).
+  - `tests/stage0551.unit.test.mjs`: **10/10** — A/A2 ator não autorizado; B membership revogada por trigger entre autorização inicial e claim detectada na transação (recurso intacto, sem tombstone, claim revertido); C/D retry do proprietário e bloqueio a ADMIN; E ADMIN ativo/revogação/orgId divergente/documento global; F concorrência com uma execução efetiva e um tombstone; G1 falha antes do claim e retry; G2 falha no purge com rollback e retry; G3 falha de auditoria de conclusão; G4 falha de auditoria de falha com estado coerente.
+  - `tests/stage055.unit.test.mjs`: **13/13**.
+  - `tests/integration.test.mjs`: **4/4**.
+  - `tests/smoke.test.mjs`: **2/2**.
+
+### 8.4 Limitações
+
+- Conformidade LGPD não é declarada; decisões jurídicas J-01 a J-11 pendentes.
+- Nenhum workflow de CI foi executado ou comprovado.
+- Sem benchmark Ollama/RAG; frontend não alterado/buildado.
+- Garantia transacional validada em SQLite; comportamento em banco remoto/multi-instância depende do isolamento do banco e não foi testado.
+- Falhas `RAISE(ABORT)` de triggers SQLite aparecem no Prisma como erro de constraint; os testes verificam o efeito real (rollback, status, tombstone e retry).
+- Retry de rede nos testes HTTP mitiga reset transitório de conexão keep-alive; não altera a semântica dos endpoints.
+
+### 8.5 Git
+
+- Branch `audit/tributai`; commit e push normal somente nessa branch (sem force push).
+- `main` inalterada; sem merge; sem deploy.

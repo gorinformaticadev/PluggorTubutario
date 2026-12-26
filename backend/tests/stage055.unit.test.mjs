@@ -424,8 +424,11 @@ test('Exclusão rotação: HMAC e criptografia independentes, versão antiga pro
   const { req, trigger } = await createFailingDeletion(svc1, user.id, mem.id);
   try {
     assert.equal(req.status, 'failed');
-    assert.equal(req.subjectRefKeyVersion, 'aes-256-gcm-v1');
-    assert.equal(req.subjectHashKeyVersion, 'hmac-sha256-v1');
+    const stored1 = await prisma.deletionRequest.findUnique({ where: { id: req.id } });
+    assert.equal(stored1.subjectRefKeyVersion, 'aes-256-gcm-v1');
+    assert.equal(stored1.subjectHashKeyVersion, 'hmac-sha256-v1');
+    assert.equal(req.subjectRef, undefined, 'subjectRef não deve ser exposto');
+    assert.equal(req.subjectHash, undefined, 'subjectHash não deve ser exposto');
   } finally {
     await dropTrigger(trigger);
   }
@@ -454,8 +457,11 @@ test('Exclusão rotação: HMAC e criptografia independentes, versão antiga pro
   const mem2 = await createMemory(user.id);
   const req2 = await svc2.requestDeletion(user.id, null, 'user_memory', mem2.id);
   assert.equal(req2.status, 'completed');
-  assert.equal(req2.subjectRefKeyVersion, 'aes-256-gcm-v2');
-  assert.equal(req2.subjectHashKeyVersion, 'hmac-sha256-v2');
+  const stored2 = await prisma.deletionRequest.findUnique({ where: { id: req2.id } });
+  assert.equal(stored2.subjectRefKeyVersion, 'aes-256-gcm-v2');
+  assert.equal(stored2.subjectHashKeyVersion, 'hmac-sha256-v2');
+  assert.equal(req2.subjectRef, undefined, 'subjectRef não deve ser exposto');
+  assert.equal(req2.subjectHash, undefined, 'subjectHash não deve ser exposto');
   const tomb2 = await prisma.deletionTombstone.findFirst({ where: { deletionRequestId: req2.id } });
   assert.ok(tomb2);
   assert.equal(tomb2.keyVersion, 'hmac-sha256-v2');

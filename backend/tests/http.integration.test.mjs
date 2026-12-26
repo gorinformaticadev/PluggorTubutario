@@ -199,11 +199,26 @@ process.on('exit', () => {
 
 const cookieCache = new Map();
 
+async function fetchWithRetry(url, opts) {
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await fetch(url, opts);
+    } catch (e) {
+      lastErr = e;
+      // Reset transitório de conexão keep-alive: repetir a requisição.
+      if (!['ECONNRESET', 'UND_ERR_SOCKET'].includes(e?.cause?.code)) throw e;
+      await sleep(100);
+    }
+  }
+  throw lastErr;
+}
+
 async function login(phone) {
   if (cookieCache.has(phone)) {
     return { cookie: cookieCache.get(phone), status: 200 };
   }
-  const r = await fetch(`${BASE}/api/auth/login`, {
+  const r = await fetchWithRetry(`${BASE}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ phone, password: PASSWORD }),
@@ -222,7 +237,7 @@ async function req(method, p, cookie, body) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
-  return fetch(`${BASE}/api${p}`, opts);
+  return fetchWithRetry(`${BASE}/api${p}`, opts);
 }
 
 async function createFailDeleteTrigger(name, table, id) {
@@ -750,6 +765,140 @@ test('HTTP exclusão: usuário sem autorização não reprocessa solicitação a
   } finally {
     await dropTrigger(trigger);
   }
+});
+
+// ===================== AUTORIZAÇÃO NA EXCLUSÃO (ETAPA 05.5.1) =====================
+
+test('HTTP exclusão 05.5.1: ator não autorizado com subjectRef inválido não altera status, attempts, processingToken nem gera auditoria', async () => {
+  const { cookie: ownerCookie } = await login(USERA_PHONE);
+  const { cookie: adminOrgCookie } = await login(USERB_PHONE);
+  const { cookie: outsiderCookie } = await login(USERD_PHONE);
+  const memRes = await req('POST', '/memory/user', ownerCookie, { content: 'mem memoria nao autorizada', originOrgId: seeded.org2.id });
+  const { id: memId } = await memRes.json();
+  const trigger = `trg_del_unauth_${memId}`;
+  try {
+    await createFailDeleteTrigger(trigger, 'UserMemory', memId);
+    const delRes = await req('POST', '/deletion/request', ownerCookie, { subjectType: 'user_memory', subjectId: memId, orgId: seeded.org2.id });
+    const deletion = await delRes.json();
+    assert.equal(deletion.status, 'failed');
+    await dropTrigger(trigger);
+
+    const tampered = randomBytes(60).toString('base64');
+    await prisma.deletionRequest.update({ where: { id: deletion.id }, data: { subjectRef: tampered } });
+    const before = await prisma.deletionRequest.findUnique({ where: { id: deletion.id } });
+
+    for (const attackerCookie of [adminOrgCookie, outsiderCookie]) {
+      const attack = await req('POST', `/deletion/requests/${deletion.id}/process`, attackerCookie);
+      assert.equal(attack.status, 403);
+      const body = await attack.json();
+      assert.ok(!String(body.message || '').includes(tampered));
+    }
+    const after = await prisma.deletionRequest.findUnique({ where: { id: deletion.id } });
+    assert.equal(after.status, before.status);
+    assert.equal(after.attempts, before.attempts);
+    assert.equal(after.processingToken, before.processingToken);
+    assert.equal(after.lastError, before.lastError);
+    const auditCount = await prisma.auditEvent.count({
+      where: { action: 'deletion.validation_failed', resourceId: deletion.id },
+    });
+    assert.equal(auditCount, 0, 'nenhuma auditoria de falha para ator não autorizado');
+    assert.ok(await prisma.userMemory.findUnique({ where: { id: memId } }), 'memória intacta');
+
+    // Proprietário legítimo recebe erro controlado de validação, sanitizado.
+    const ownerAttempt = await req('POST', `/deletion/requests/${deletion.id}/process`, ownerCookie);
+    assert.equal(ownerAttempt.status, 403);
+    const ownerBody = await ownerAttempt.json();
+    assert.equal(ownerBody.message, 'Não foi possível validar a solicitação de exclusão.');
+    assert.ok(!String(ownerBody.message || '').includes(tampered));
+    const ownerUpdated = await prisma.deletionRequest.findUnique({ where: { id: deletion.id } });
+    assert.notEqual(ownerUpdated.status, 'completed');
+    assert.equal(ownerUpdated.lastError, 'falha ao decifrar referencia');
+    assert.ok(!String(ownerUpdated.lastError || '').includes(tampered));
+    const ownerDetail = await req('GET', `/deletion/requests/${deletion.id}`, ownerCookie);
+    assert.equal(ownerDetail.status, 403);
+    const ownerDetailBody = await ownerDetail.json();
+    assert.ok(!JSON.stringify(ownerDetailBody).includes(tampered));
+    assert.equal(await prisma.deletionTombstone.count({ where: { deletionRequestId: deletion.id } }), 0);
+  } finally {
+    await dropTrigger(trigger);
+  }
+});
+
+test('HTTP exclusão 05.5.1: ator não autorizado com versão de chave ausente não altera estado', async () => {
+  const { cookie: ownerCookie } = await login(USERA_PHONE);
+  const { cookie: adminOrgCookie } = await login(USERB_PHONE);
+  const { cookie: outsiderCookie } = await login(USERD_PHONE);
+  const memRes = await req('POST', '/memory/user', ownerCookie, { content: 'mem versao nao autorizada', originOrgId: seeded.org2.id });
+  const { id: memId } = await memRes.json();
+  const trigger = `trg_del_unauth_ver_${memId}`;
+  try {
+    await createFailDeleteTrigger(trigger, 'UserMemory', memId);
+    const delRes = await req('POST', '/deletion/request', ownerCookie, { subjectType: 'user_memory', subjectId: memId, orgId: seeded.org2.id });
+    const deletion = await delRes.json();
+    await dropTrigger(trigger);
+    await prisma.deletionRequest.update({
+      where: { id: deletion.id },
+      data: { subjectRefKeyVersion: 'aes-256-gcm-v99' },
+    });
+    const before = await prisma.deletionRequest.findUnique({ where: { id: deletion.id } });
+    for (const attackerCookie of [adminOrgCookie, outsiderCookie]) {
+      const attack = await req('POST', `/deletion/requests/${deletion.id}/process`, attackerCookie);
+      assert.equal(attack.status, 403);
+    }
+    const after = await prisma.deletionRequest.findUnique({ where: { id: deletion.id } });
+    assert.equal(after.status, before.status);
+    assert.equal(after.attempts, before.attempts);
+    assert.equal(after.processingToken, before.processingToken);
+    assert.equal(after.lastError, before.lastError);
+    assert.equal(
+      await prisma.auditEvent.count({ where: { action: 'deletion.validation_failed', resourceId: deletion.id } }),
+      0,
+    );
+    assert.ok(await prisma.userMemory.findUnique({ where: { id: memId } }), 'memória intacta');
+
+    // Proprietário legítimo detecta versão ausente com erro sanitizado.
+    const ownerAttempt = await req('POST', `/deletion/requests/${deletion.id}/process`, ownerCookie);
+    assert.equal(ownerAttempt.status, 403);
+    const ownerUpdated = await prisma.deletionRequest.findUnique({ where: { id: deletion.id } });
+    assert.equal(ownerUpdated.lastError, 'chave de criptografia indisponivel');
+    assert.equal(await prisma.deletionTombstone.count({ where: { deletionRequestId: deletion.id } }), 0);
+
+    // SUPER_ADMIN pode atuar conforme política.
+    const { cookie: superCookie } = await login(ADMIN_PHONE);
+    const superAttempt = await req('POST', `/deletion/requests/${deletion.id}/process`, superCookie);
+    assert.equal(superAttempt.status, 403, 'versão de chave continua fail-closed mesmo para SUPER_ADMIN');
+    const superUpdated = await prisma.deletionRequest.findUnique({ where: { id: deletion.id } });
+    assert.equal(superUpdated.status, 'failed');
+    assert.equal(await prisma.deletionTombstone.count({ where: { deletionRequestId: deletion.id } }), 0);
+  } finally {
+    await dropTrigger(trigger);
+  }
+});
+
+test('HTTP exclusão 05.5.1: detalhe da solicitação não expõe subjectRef, subjectHash nem versões de chave', async () => {
+  const { cookie: ownerCookie } = await login(USERA_PHONE);
+  const memRes = await req('POST', '/memory/user', ownerCookie, { content: 'mem detalhe sanitizado' });
+  const { id: memId } = await memRes.json();
+  const delRes = await req('POST', '/deletion/request', ownerCookie, { subjectType: 'user_memory', subjectId: memId });
+  assert.equal(delRes.status, 201);
+  const deletion = await delRes.json();
+  assert.equal(deletion.status, 'completed');
+  for (const field of ['subjectRef', 'subjectHash', 'subjectRefKeyVersion', 'subjectHashKeyVersion']) {
+    assert.equal(deletion[field], undefined, `resposta não deve expor ${field}`);
+  }
+  const detail = await req('GET', `/deletion/requests/${deletion.id}`, ownerCookie);
+  assert.equal(detail.status, 200);
+  const body = await detail.json();
+  for (const field of ['subjectRef', 'subjectHash', 'subjectRefKeyVersion', 'subjectHashKeyVersion']) {
+    assert.equal(body[field], undefined, `detalhe não deve expor ${field}`);
+  }
+  const list = await req('GET', '/deletion/requests', ownerCookie);
+  assert.equal(list.status, 200);
+  const rows = await list.json();
+  const found = rows.find((r) => r.id === deletion.id);
+  assert.ok(found);
+  assert.equal(found.subjectRef, undefined);
+  assert.equal(found.subjectHash, undefined);
 });
 
 // ===================== GOVERNANÇA (ETAPA 05.5) =====================

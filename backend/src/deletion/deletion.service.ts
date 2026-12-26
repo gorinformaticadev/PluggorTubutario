@@ -142,12 +142,13 @@ export class DeletionService {
     isRequester: boolean,
     globalAdmin: boolean,
     allowMissing: boolean,
+    client: any = this.prisma,
   ): Promise<void> {
     if (subjectType === 'user_memory') {
-      const mem = await this.prisma.userMemory.findUnique({ where: { id: subjectId } });
+      const mem = await client.userMemory.findUnique({ where: { id: subjectId } });
       if (!mem) {
         if (!allowMissing) throw new NotFoundException('Memória não encontrada.');
-        return this.authorizeMissingResource(userId, orgId, subjectType, isRequester, globalAdmin);
+        return this.authorizeMissingResource(userId, orgId, subjectType, isRequester, globalAdmin, client);
       }
       // Memória pessoal: membership organizacional não substitui propriedade.
       if (orgId && mem.originOrgId && mem.originOrgId !== orgId) throw new ForbiddenException('Escopo inválido.');
@@ -158,41 +159,44 @@ export class DeletionService {
     }
 
     if (subjectType === 'org_memory') {
-      const mem = await this.prisma.organizationMemory.findUnique({ where: { id: subjectId } });
+      const mem = await client.organizationMemory.findUnique({ where: { id: subjectId } });
       if (!mem) {
         if (!allowMissing) throw new NotFoundException('Memória não encontrada.');
-        return this.authorizeMissingResource(userId, orgId, subjectType, isRequester, globalAdmin);
+        return this.authorizeMissingResource(userId, orgId, subjectType, isRequester, globalAdmin, client);
       }
-      if (orgId && orgId !== mem.orgId) throw new ForbiddenException('Escopo inválido.');
+      if (orgId !== null && orgId !== mem.orgId) throw new ForbiddenException('Escopo inválido.');
       if (globalAdmin) return;
-      await this.orgs.assertMembership(userId, mem.orgId, 'ADMIN');
+      // Recurso organizacional exige ADMIN da organização real e escopo declarado.
+      if (orgId === null) throw new ForbiddenException('Escopo inválido.');
+      await this.orgs.assertMembership(userId, mem.orgId, 'ADMIN', client);
       return;
     }
 
     if (subjectType === 'conversation') {
-      const conv = await this.prisma.conversation.findUnique({ where: { id: subjectId } });
+      const conv = await client.conversation.findUnique({ where: { id: subjectId } });
       if (!conv) {
         if (!allowMissing) throw new NotFoundException('Conversa não encontrada.');
-        return this.authorizeMissingResource(userId, orgId, subjectType, isRequester, globalAdmin);
+        return this.authorizeMissingResource(userId, orgId, subjectType, isRequester, globalAdmin, client);
       }
-      if (orgId && orgId !== (conv.orgId ?? null)) throw new ForbiddenException('Escopo inválido.');
+      if (orgId !== null && orgId !== (conv.orgId ?? null)) throw new ForbiddenException('Escopo inválido.');
       if (globalAdmin) return;
       if (conv.userId === userId) return;
       if (!conv.orgId) throw new ForbiddenException('Acesso negado.');
-      await this.orgs.assertMembership(userId, conv.orgId, 'ADMIN');
+      if (orgId === null) throw new ForbiddenException('Escopo inválido.');
+      await this.orgs.assertMembership(userId, conv.orgId, 'ADMIN', client);
       return;
     }
 
     if (subjectType === 'document') {
-      const doc = await this.prisma.document.findUnique({ where: { id: subjectId } });
+      const doc = await client.document.findUnique({ where: { id: subjectId } });
       if (!doc) {
         if (!allowMissing) throw new NotFoundException('Documento não encontrado.');
-        return this.authorizeMissingResource(userId, orgId, subjectType, isRequester, globalAdmin);
+        return this.authorizeMissingResource(userId, orgId, subjectType, isRequester, globalAdmin, client);
       }
-      if (orgId && orgId !== (doc.orgId ?? null)) throw new ForbiddenException('Escopo inválido.');
+      if (orgId !== null && orgId !== (doc.orgId ?? null)) throw new ForbiddenException('Escopo inválido.');
       if (globalAdmin) return;
-      if (!doc.orgId) throw new ForbiddenException('Acesso negado.');
-      await this.orgs.assertMembership(userId, doc.orgId, 'ADMIN');
+      if (!doc.orgId || orgId === null) throw new ForbiddenException('Acesso negado.');
+      await this.orgs.assertMembership(userId, doc.orgId, 'ADMIN', client);
       return;
     }
 
@@ -205,6 +209,7 @@ export class DeletionService {
     subjectType: string,
     isRequester: boolean,
     globalAdmin: boolean,
+    client: any = this.prisma,
   ): Promise<void> {
     if (globalAdmin) return;
     if (subjectType === 'user_memory') {
@@ -214,27 +219,34 @@ export class DeletionService {
     if (subjectType === 'conversation') {
       if (isRequester) return;
       if (orgId) {
-        await this.orgs.assertMembership(userId, orgId, 'ADMIN');
+        await this.orgs.assertMembership(userId, orgId, 'ADMIN', client);
         return;
       }
       throw new ForbiddenException('Acesso negado.');
     }
     if (subjectType === 'org_memory' || subjectType === 'document') {
       if (!orgId) throw new ForbiddenException('Acesso negado.');
-      await this.orgs.assertMembership(userId, orgId, 'ADMIN');
+      await this.orgs.assertMembership(userId, orgId, 'ADMIN', client);
       return;
     }
     throw new ForbiddenException('Acesso negado.');
   }
 
-  private async authorizeSubject(userId: string, orgId: string | null, subjectType: string, subjectId: string) {
-    const globalAdmin = await this.isGlobalAdmin(userId);
-    await this.authorizeResource(userId, orgId, subjectType, subjectId, false, globalAdmin, false);
+  private async authorizeSubject(
+    userId: string,
+    orgId: string | null,
+    subjectType: string,
+    subjectId: string,
+    client: any = this.prisma,
+  ) {
+    const globalAdmin = await this.isGlobalAdmin(userId, client);
+    await this.authorizeResource(userId, orgId, subjectType, subjectId, false, globalAdmin, false, client);
   }
 
   async requestDeletion(actorUserId: string, orgId: string | null, subjectType: string, subjectId: string, reason?: string) {
-    await this.authorizeSubject(actorUserId, orgId, subjectType, subjectId);
+    // Escopo efetivo: usa o orgId informado (validado contra o recurso real) ou infere do recurso.
     const effectiveOrgId = orgId ?? (await this.inferOrgId(subjectType, subjectId));
+    await this.authorizeSubject(actorUserId, effectiveOrgId, subjectType, subjectId);
     const hmacVersion = this.hmacKeyVersion;
     const subjectHash = this.hmacSubject(subjectType, subjectId, hmacVersion);
     const encryptionVersion = this.encryptionKeyVersion;
@@ -256,13 +268,38 @@ export class DeletionService {
       await this.audit.log({ orgId: effectiveOrgId, action: 'deletion.request', resourceType: subjectType, resourceId: subjectId, actorUserId, actorType: 'user', metadata: { deletionRequestId: r.id } }, tx);
       return r;
     });
-    // process immediately; failures are persisted and can be retried
+    // process immediately; processing failures are persisted and can be retried
     try {
       await this.processAttempt(req.id, subjectType, subjectId, effectiveOrgId, actorUserId, subjectHash);
-    } catch {
-      // request already marked failed when processing failed
+    } catch (e: any) {
+      if (e instanceof ForbiddenException) {
+        // Erro de autorização não é falha de processamento: não alterar o estado.
+        throw e;
+      }
+      this.logger.warn(`Solicitação ${req.id}: processamento inicial não concluído (${this.sanitizeError(e?.message)}).`);
     }
-    return this.prisma.deletionRequest.findUnique({ where: { id: req.id } }) as any;
+    const persisted = await this.prisma.deletionRequest.findUnique({ where: { id: req.id } });
+    if (!persisted) throw new NotFoundException('Solicitação não encontrada.');
+    // Não alterar o estado de outra execução: cada execução só grava com o próprio token.
+    return this.present(persisted);
+  }
+
+  private async releaseClaim(
+    requestId: string,
+    token: string,
+    previousStatus: string,
+    previousLastError: string | null,
+  ) {
+    await this.prisma.deletionRequest.updateMany({
+      where: { id: requestId, status: 'processing', processingToken: token },
+      data: {
+        status: previousStatus,
+        lastError: previousLastError,
+        processingToken: null,
+        processingStartedAt: null,
+        attempts: { decrement: 1 },
+      },
+    });
   }
 
   private async claim(requestId: string): Promise<string | null> {
@@ -302,11 +339,17 @@ export class DeletionService {
     if (req.status === 'completed') return;
     if (expectedHash && req.subjectHash !== expectedHash) throw new ForbiddenException('Integridade inválida.');
 
-    // Revalidar autorização sobre o recurso real antes de assumir o processamento.
-    await this.authorizeByRequest(actorUserId, req, { recordValidationFailure: false });
+    // Autorização preliminar + revalidação sobre o recurso real antes do claim.
+    const initial = await this.authorizeByRequest(actorUserId, req, { recordValidationFailure: false });
+    if (!initial.subjectId || initial.subjectId !== subjectId) {
+      throw new ForbiddenException('Integridade inválida.');
+    }
 
     const token = await this.claim(requestId);
     if (!token) throw new ConflictException('Solicitação não disponível para processamento.');
+
+    const previousStatus = req.status === 'failed' ? 'failed' : 'pending';
+    const previousLastError = req.lastError ?? null;
 
     try {
       await this.prisma.$transaction(async (tx) => {
@@ -317,8 +360,20 @@ export class DeletionService {
         });
         if (owned.count !== 1) throw new ConflictException('Lease de processamento perdido.');
 
-        await this.purge(tx, subjectType, subjectId);
-        await this.verifyPurged(tx, subjectType, subjectId);
+        // Revalidar a solicitação, a autorização do ator e o membership organizacional
+        // usando o cliente transacional (mesma transação do expurgo).
+        const fresh = await tx.deletionRequest.findUnique({ where: { id: requestId } });
+        if (!fresh) throw new ConflictException('Solicitação não encontrada.');
+        if (expectedHash && fresh.subjectHash !== expectedHash) {
+          throw new ForbiddenException('Integridade inválida.');
+        }
+        const auth = await this.authorizeByRequest(actorUserId, fresh, { recordValidationFailure: false }, tx);
+        if (!auth.subjectId || auth.subjectId !== subjectId) {
+          throw new ForbiddenException('Integridade inválida.');
+        }
+
+        await this.purge(tx, fresh.subjectType, auth.subjectId);
+        await this.verifyPurged(tx, fresh.subjectType, auth.subjectId);
 
         // Unicidade de deletionRequestId em DeletionTombstone garante idempotência.
         await tx.deletionTombstone.upsert({
@@ -326,9 +381,9 @@ export class DeletionService {
           update: {},
           create: {
             deletionRequestId: requestId,
-            subjectType,
-            subjectHash: req.subjectHash,
-            keyVersion: req.subjectHashKeyVersion || this.hmacKeyVersion,
+            subjectType: fresh.subjectType,
+            subjectHash: fresh.subjectHash,
+            keyVersion: fresh.subjectHashKeyVersion || this.hmacKeyVersion,
           },
         });
 
@@ -339,26 +394,40 @@ export class DeletionService {
         if (done.count !== 1) throw new ConflictException('Lease de processamento perdido.');
 
         await this.audit.log(
-          { orgId, action: 'deletion.complete', resourceType: subjectType, resourceId: subjectId, actorUserId, actorType: 'user', metadata: { deletionRequestId: requestId } },
+          { orgId, action: 'deletion.complete', resourceType: fresh.subjectType, resourceId: auth.subjectId, actorUserId, actorType: 'user', metadata: { deletionRequestId: requestId } },
           tx,
         );
       });
     } catch (e: any) {
+      if (e instanceof ForbiddenException) {
+        // Erro de autorização não é convertido em falha de processamento.
+        await this.releaseClaim(requestId, token, previousStatus, previousLastError);
+        throw e;
+      }
+      if (e instanceof ConflictException) {
+        // Lease perdido: não alterar o estado de outra execução.
+        this.logger.warn(`Solicitação ${requestId}: ${this.sanitizeError(e?.message)}`);
+        throw e;
+      }
       const msg = this.sanitizeError(e?.message);
       const failed = await this.prisma.deletionRequest.updateMany({
         where: { id: requestId, status: 'processing', processingToken: token },
         data: { status: 'failed', lastError: msg, processingToken: null },
       });
       if (failed.count === 1) {
-        await this.audit.log({
-          orgId,
-          action: 'deletion.failed',
-          resourceType: subjectType,
-          resourceId: subjectId,
-          actorUserId,
-          actorType: 'user',
-          metadata: { deletionRequestId: requestId, error: msg },
-        });
+        try {
+          await this.audit.log({
+            orgId,
+            action: 'deletion.failed',
+            resourceType: subjectType,
+            resourceId: subjectId,
+            actorUserId,
+            actorType: 'user',
+            metadata: { deletionRequestId: requestId, error: msg },
+          });
+        } catch (auditErr: any) {
+          this.logger.warn(`Solicitação ${requestId}: auditoria de falha não registrada (${this.sanitizeError(auditErr?.message)}).`);
+        }
       }
       throw e;
     }
@@ -451,8 +520,9 @@ export class DeletionService {
   private async recordValidationFailure(req: any, code: string, actorUserId: string) {
     const safe = this.sanitizeValidationCode(code);
     this.logger.warn(`Solicitação ${req.id}: validação de referência falhou (${safe}).`);
+    // Não sobrescrever solicitações em processamento por outra execução nem concluídas.
     const updated = await this.prisma.deletionRequest.updateMany({
-      where: { id: req.id, status: { not: 'completed' } },
+      where: { id: req.id, status: { notIn: ['completed', 'processing'] } },
       data: { status: 'failed', lastError: safe, processingToken: null, attempts: { increment: 1 } },
     });
     if (updated.count === 1) {
@@ -472,21 +542,61 @@ export class DeletionService {
     const req = await this.prisma.deletionRequest.findUnique({ where: { id } });
     if (!req) throw new NotFoundException('Solicitação não encontrada.');
     const { subjectId } = await this.authorizeByRequest(actorUserId, req, { recordValidationFailure: true });
-    if (req.status === 'completed') return req;
+    if (req.status === 'completed') return this.present(req);
     if (!subjectId) throw new ForbiddenException('Reprocessamento indisponível: referência ausente.');
     await this.processAttempt(id, req.subjectType, subjectId, req.orgId, actorUserId, req.subjectHash);
-    return this.prisma.deletionRequest.findUnique({ where: { id } }) as any;
+    const finalReq = await this.prisma.deletionRequest.findUnique({ where: { id } });
+    return this.present(finalReq);
+  }
+
+  /**
+   * Autorização preliminar por metadados (por tipo de recurso), ANTES de
+   * descriptografar/validar subjectRef e subjectHash.
+   * - user_memory: requester ou SUPER_ADMIN (ADMIN de organização não).
+   * - org_memory / document: ADMIN da organização correspondente ou SUPER_ADMIN.
+   * - conversation: requester (proprietário) ou ADMIN da organização correspondente ou SUPER_ADMIN.
+   */
+  private async authorizeRequestMetadata(
+    actorUserId: string,
+    subjectType: string,
+    reqOrgId: string | null,
+    isRequester: boolean,
+    globalAdmin: boolean,
+    client: any = this.prisma,
+  ): Promise<void> {
+    if (globalAdmin) return;
+    if (subjectType === 'user_memory') {
+      if (isRequester) return;
+      throw new ForbiddenException('Acesso negado.');
+    }
+    if (subjectType === 'org_memory' || subjectType === 'document') {
+      if (!reqOrgId) throw new ForbiddenException('Acesso negado.');
+      await this.orgs.assertMembership(actorUserId, reqOrgId, 'ADMIN', client);
+      return;
+    }
+    if (subjectType === 'conversation') {
+      if (isRequester) return;
+      if (!reqOrgId) throw new ForbiddenException('Acesso negado.');
+      await this.orgs.assertMembership(actorUserId, reqOrgId, 'ADMIN', client);
+      return;
+    }
+    throw new ForbiddenException('Tipo de sujeito não suportado.');
   }
 
   private async authorizeByRequest(
     actorUserId: string,
     req: any,
     options: { recordValidationFailure?: boolean } = {},
+    client: any = this.prisma,
   ): Promise<{ subjectId: string | null }> {
-    const globalAdmin = await this.isGlobalAdmin(actorUserId);
+    const globalAdmin = await this.isGlobalAdmin(actorUserId, client);
     const isRequester = req.requesterUserId === actorUserId;
     const reqOrgId = req.orgId ?? null;
 
+    // 1) Autorização preliminar: ator não autorizado nunca valida/altera a solicitação.
+    await this.authorizeRequestMetadata(actorUserId, req.subjectType, reqOrgId, isRequester, globalAdmin, client);
+
+    // 2) Somente após autorização preliminar: validar subjectRef, descriptografia e HMAC.
     if (req.subjectRef) {
       let subjectId: string;
       try {
@@ -500,37 +610,20 @@ export class DeletionService {
         }
         throw new ForbiddenException('Não foi possível validar a solicitação de exclusão.');
       }
-      await this.authorizeResource(actorUserId, reqOrgId, req.subjectType, subjectId, isRequester, globalAdmin, true);
+      // 3) Revalidar autorização sobre o recurso real e membership atual com o cliente informado.
+      await this.authorizeResource(actorUserId, reqOrgId, req.subjectType, subjectId, isRequester, globalAdmin, true, client);
       return { subjectId };
     }
 
-    // Sem subjectRef: não é possível reprocessar; autorização por metadados para consulta.
-    if (req.subjectType === 'user_memory') {
-      if (globalAdmin || isRequester) return { subjectId: null };
-      throw new ForbiddenException('Acesso negado.');
-    }
-    if (req.subjectType === 'org_memory' || req.subjectType === 'document') {
-      if (globalAdmin) return { subjectId: null };
-      if (!reqOrgId) throw new ForbiddenException('Acesso negado.');
-      await this.orgs.assertMembership(actorUserId, reqOrgId, 'ADMIN');
-      return { subjectId: null };
-    }
-    if (req.subjectType === 'conversation') {
-      if (globalAdmin || isRequester) return { subjectId: null };
-      if (reqOrgId) {
-        await this.orgs.assertMembership(actorUserId, reqOrgId, 'ADMIN');
-        return { subjectId: null };
-      }
-      throw new ForbiddenException('Acesso negado.');
-    }
-    throw new ForbiddenException('Tipo de sujeito não suportado.');
+    // Sem subjectRef: autorização preliminar já validada; não é possível reprocessar.
+    return { subjectId: null };
   }
 
   async getRequest(actorUserId: string, id: string) {
     const req = await this.prisma.deletionRequest.findUnique({ where: { id } });
     if (!req) throw new NotFoundException('Solicitação não encontrada.');
     await this.authorizeByRequest(actorUserId, req);
-    return req;
+    return this.present(req);
   }
 
   async completeRequest(actorUserId: string, id: string) {
@@ -538,7 +631,13 @@ export class DeletionService {
     if (!req) throw new NotFoundException('Solicitação não encontrada.');
     await this.authorizeByRequest(actorUserId, req);
     if (req.status !== 'completed') throw new ForbiddenException('Solicitação não foi processada com sucesso.');
-    return req;
+    return this.present(req);
+  }
+
+  private present(req: any) {
+    if (!req) return req;
+    const { subjectRef, subjectHash, subjectRefKeyVersion, subjectHashKeyVersion, ...safe } = req;
+    return safe;
   }
 
   async listRequests(actorUserId: string, orgId?: string) {
@@ -546,7 +645,7 @@ export class DeletionService {
     if (orgId) {
       if (!globalAdmin) {
         await this.orgs.assertMembership(actorUserId, orgId, 'ADMIN');
-        return this.prisma.deletionRequest.findMany({
+        const rows = await this.prisma.deletionRequest.findMany({
           where: {
             orgId,
             OR: [{ subjectType: { not: 'user_memory' } }, { requesterUserId: actorUserId }],
@@ -554,13 +653,17 @@ export class DeletionService {
           orderBy: { createdAt: 'desc' },
           take: 200,
         });
+        return rows.map((r) => this.present(r));
       }
-      return this.prisma.deletionRequest.findMany({ where: { orgId }, orderBy: { createdAt: 'desc' }, take: 200 });
+      const all = await this.prisma.deletionRequest.findMany({ where: { orgId }, orderBy: { createdAt: 'desc' }, take: 200 });
+      return all.map((r) => this.present(r));
     }
     if (!globalAdmin) {
-      return this.prisma.deletionRequest.findMany({ where: { requesterUserId: actorUserId }, orderBy: { createdAt: 'desc' }, take: 200 });
+      const own = await this.prisma.deletionRequest.findMany({ where: { requesterUserId: actorUserId }, orderBy: { createdAt: 'desc' }, take: 200 });
+      return own.map((r) => this.present(r));
     }
-    return this.prisma.deletionRequest.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
+    const all = await this.prisma.deletionRequest.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
+    return all.map((r) => this.present(r));
   }
 
   private sanitizeError(msg?: string): string {
