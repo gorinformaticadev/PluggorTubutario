@@ -268,7 +268,7 @@ Sem alteração de schema, migrações ou frontend.
 - **HEAD base:** `4318f0d72debd0f84b847056d59de215e7360044`
 - **Etapa 06 (backend):** `2a26ebc533158362b30376490c48cdd6ca814efc`
 - **Etapa 07 (frontend):** `154556a444d303361e09fdb44d2ae9348e9fa9ab`
-- **Etapa 08 (CI, lockfile, docs e relatórios):** commit na branch `audit/tributai` (verificar `git rev-parse HEAD`)
+- **Etapa 08 (CI, lockfile, docs e relatórios):** `742375dabad5af3ffb347c95bbc52f6215494c69` (commit seguinte atualiza os relatórios e é o HEAD final)
 - **`main` de referência:** `51937986bb03b799473b274d57a99ce3a0878182` (inalterada)
 
 Resumo: Privacy Guard aplicado no chat; validação de memória e vínculo de `originOrgId`; correção de vazamento de rascunhos na listagem de governança; validação de membership, entradas de exclusão e auditoria; novas telas `/governanca`, `/auditoria`, memória organizacional e seletor de organização no chat; workflow de CI; documentação operacional em `docs/OPERACAO-SEGURANCA.md`.

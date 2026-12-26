@@ -155,7 +155,8 @@
 - Commits desta entrega (verificáveis com `git log`):
   - Etapa 06 (backend segurança/isolamento): `2a26ebc533158362b30376490c48cdd6ca814efc`
   - Etapa 07 (frontend): `154556a444d303361e09fdb44d2ae9348e9fa9ab`
-  - Etapa 08 (CI, lockfile, docs e relatórios): commit desta entrega na `audit/tributai` (ver `git rev-parse HEAD`)
+  - Etapa 08 (CI, lockfile, docs e relatórios): `742375dabad5af3ffb347c95bbc52f6215494c69`
+- Commit seguinte apenas atualiza este relatório com os SHAs reais; HEAD final confirmado com `git rev-parse HEAD` e `git ls-remote`.
 - Push normal para `audit/tributai`, sem force push, sem merge, sem deploy.
 - `main` inalterada em `51937986bb03b799473b274d57a99ce3a0878182`.
 
@@ -167,5 +168,6 @@
 
 ## 12. Commits e HEAD
 
-- HEAD final da `audit/tributai` após o push: ver `git rev-parse HEAD` / `git ls-remote origin refs/heads/audit/tributai`.
-- Confirmação de push e de `main` inalterada registrada no relato de encerramento.
+- SHAs desta entrega: `2a26ebc533158362b30376490c48cdd6ca814efc` (Etapa 06), `154556a444d303361e09fdb44d2ae9348e9fa9ab` (Etapa 07), `742375dabad5af3ffb347c95bbc52f6215494c69` (Etapa 08).
+- O commit de atualização deste relatório é o HEAD final da `audit/tributai` (confirmado por `git ls-remote origin refs/heads/audit/tributai`).
+- Push remoto confirmado em `audit/tributai`; `main` permanece em `51937986bb03b799473b274d57a99ce3a0878182`.
