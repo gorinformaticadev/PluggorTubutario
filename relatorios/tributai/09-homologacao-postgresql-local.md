@@ -16,7 +16,7 @@ Validar localmente a compatibilidade real do TributAI com PostgreSQL 17, incluin
 ## 3. Commit inicial e final
 
 - Commit inicial desta etapa: `5c308256fabce523e68fe1fea4bc8ce2e39a4f16`.
-- Commit final desta etapa: `b325b7ba798d4fe7f7d55558cfcb0c8efa9494cf` (push confirmado em `origin/audit/tributai`).
+- Commit principal da etapa: `b325b7ba798d4fe7f7d55558cfcb0c8efa9494cf`. SHA remoto final confirmado após o push (ver resposta final).
 
 ## 4. Ambiente utilizado
 
