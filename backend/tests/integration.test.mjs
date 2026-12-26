@@ -1,12 +1,71 @@
-import { test } from 'node:test';
+import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { PrismaClient } from '../node_modules/@prisma/client/index.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
-const dbPath = '/tmp/scratchpad/fresh.db';
-const prisma = new PrismaClient({ datasources: { db: { url: `file:${dbPath}` } } });
+const BACKEND = path.resolve('.');
+
+let TMP_DIR = '';
+let DB_PATH = '';
+let prisma = null;
+
+function cleanup() {
+  if (prisma) {
+    const client = prisma;
+    prisma = null;
+    try {
+      client.$disconnect().catch(() => {});
+    } catch {}
+  }
+  if (TMP_DIR) {
+    const dir = TMP_DIR;
+    TMP_DIR = '';
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+before(async () => {
+  TMP_DIR = mkdtempSync(path.join(tmpdir(), 'tributai-triggers-'));
+  DB_PATH = path.join(TMP_DIR, 'fresh.db');
+  execFileSync(process.execPath, ['node_modules/prisma/build/index.js', 'migrate', 'deploy'], {
+    cwd: BACKEND,
+    env: { ...process.env, DATABASE_URL: `file:${DB_PATH}` },
+    stdio: 'ignore',
+  });
+  prisma = new PrismaClient({ datasources: { db: { url: `file:${DB_PATH}` } } });
+});
+
+after(async () => {
+  if (prisma) {
+    const client = prisma;
+    prisma = null;
+    try {
+      await client.$disconnect();
+    } catch {}
+  }
+  if (TMP_DIR) {
+    const dir = TMP_DIR;
+    TMP_DIR = '';
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+});
+process.on('exit', cleanup);
 
 async function makeUserMemory() {
-  const user = await prisma.user.create({ data: { phone: `55${Date.now()}${Math.floor(Math.random()*1000)}`, passwordHash: 'x', role: 'USER' } });
+  const user = await prisma.user.create({
+    data: {
+      phone: `55${Date.now()}${Math.floor(Math.random() * 1000)}`,
+      passwordHash: 'x',
+      role: 'USER',
+    },
+  });
   const um = await prisma.userMemory.create({ data: { ownerUserId: user.id, content: 'c' } });
   return { user, um };
 }
@@ -60,5 +119,3 @@ test('trigger: MemoryVersion exactly_one', async () => {
   }
   assert.equal(failed, true);
 });
-
-await prisma.$disconnect();

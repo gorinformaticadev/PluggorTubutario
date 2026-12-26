@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Logger,
   NotFoundException,
   Param,
   Post,
@@ -41,6 +42,8 @@ class ChatDto {
 @Controller('chat')
 @UseGuards(AuthGuard)
 export class ChatController {
+  private readonly logger = new Logger('ChatController');
+
   constructor(
     private readonly rag: RagService,
     private readonly prisma: PrismaService,
@@ -85,7 +88,10 @@ export class ChatController {
         });
         for (const msg of previous.reverse()) {
           if (msg.role === 'user' || msg.role === 'assistant') {
-            history.push({ role: msg.role, content: msg.content });
+            // Privacy Guard tambem no historico: mensagens antigas gravadas antes do
+            // guard podem conter dados pessoais em claro. Mascaramos apenas em memoria,
+            // sem alterar o registro armazenado. Preserva papel e ordem.
+            history.push({ role: msg.role, content: this.privacy.mask(msg.content).masked });
           }
         }
       }
@@ -128,6 +134,7 @@ export class ChatController {
       score: Number(c.score.toFixed(2)),
     }));
 
+    let persisted = true;
     if (conversationId) {
       try {
         await this.prisma.message.createMany({
@@ -141,11 +148,16 @@ export class ChatController {
             },
           ],
         });
-      } catch {
-        // A resposta ainda e devolvida mesmo se falhar o historico.
+      } catch (err) {
+        // Falha de persistencia e registrada sem expor conteudo sensivel.
+        // A resposta e devolvida (disponibilidade), mas o cliente e informado.
+        persisted = false;
+        const e = err as { name?: string; code?: string | number };
+        const code = e?.code !== undefined ? String(e.code) : 'desconhecido';
+        this.logger.error(`Falha ao persistir mensagens da conversa ${conversationId} (tipo=${e?.name ?? 'erro'}, codigo=${code}).`);
       }
     }
-    return { reply, conversationId, sources };
+    return { reply, conversationId, sources, persisted };
   }
 
   @Get('conversations')
@@ -160,7 +172,14 @@ export class ChatController {
       take: 50,
       include: { messages: { orderBy: { createdAt: 'desc' }, take: 1 } },
     });
-    return { conversations: items };
+    // Mascara na leitura para apresentacao; nao altera registros antigos no banco.
+    const conversations = items.map((c: any) => ({
+      ...c,
+      messages: Array.isArray(c.messages)
+        ? c.messages.map((m: any) => ({ ...m, content: this.privacy.mask(m.content).masked }))
+        : c.messages,
+    }));
+    return { conversations };
   }
 
   @Get('conversations/:id')
@@ -176,6 +195,14 @@ export class ChatController {
     if (!conv) {
       throw new NotFoundException('Conversa não encontrada.');
     }
-    return { conversation: conv };
+    // Mascara na leitura para apresentacao; nao altera registros antigos no banco.
+    const conversation = {
+      ...conv,
+      messages: conv.messages.map((m: any) => ({
+        ...m,
+        content: this.privacy.mask(m.content).masked,
+      })),
+    };
+    return { conversation };
   }
 }
