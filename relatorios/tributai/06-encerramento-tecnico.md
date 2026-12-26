@@ -79,10 +79,10 @@
 |---|---|---|
 | `npx prisma generate` (backend) | OK | Prisma Client 6.19.3 |
 | `tsc -p tsconfig.json` (backend, `NODE_OPTIONS=--max-old-space-size=4096`) | OK | build `dist/` sem erros |
-| `npm test` (backend) | **81/81 passando** | 38 HTTP + 10 stage0551 + 13 stage055 + 8 stage0552 + 6 stage06.security + 4 triggers + 2 smoke |
+| `npm test` (backend) | **88/88 passando** (atualizado na seção 13) | 38 HTTP + 10 stage0551 + 13 stage055 + 8 stage0552 + 6 stage06.security + 7 stage06.chat.privacy + 4 triggers + 2 smoke |
 | `npm run build` (frontend, Next.js 14.2.35) | OK | 15 páginas geradas, incluindo `/governanca` e `/auditoria` |
 | `prisma migrate deploy` em SQLite novo | OK | 12/12 migrações aplicadas |
-| Workflow GitHub Actions | **Não executado** | apenas criado; não há execução comprovada |
+| Workflow GitHub Actions | **Execução verde** (run `51971619601`, atualizado na seção 13) | jobs Backend e Frontend com `conclusion: success` |
 
 ### Cobertura relevante adicionada (Etapa 06)
 
@@ -107,20 +107,20 @@
 
 | Requisito | Implementação | Teste | Resultado | Evidência |
 |---|---|---|---|---|
-| Autorização e falhas no processamento de exclusão | `deletion.service.ts` (fases pré-claim/claim/transação, `recordPreClaimFailure`, `releaseClaim`, tombstone único) | HTTP + stage0551 + stage0552 | PASSOU (SQLite) | 81/81 testes; seções 8 e 9 do relatório 05 |
+| Autorização e falhas no processamento de exclusão | `deletion.service.ts` (fases pré-claim/claim/transação, `recordPreClaimFailure`, `releaseClaim`, tombstone único) | HTTP + stage0551 + stage0552 | PASSOU (SQLite) | 88/88 testes (seção 13); seções 8 e 9 do relatório 05 |
 | Isolamento multitenant (memória, docs, conversas, RAG) | Checagens por owner/org/membership no backend; validação de `originOrgId` | HTTP + stage055 | PASSOU (SQLite) | testes de 403, isolamento RAG e vazamento de rascunhos |
 | Memória pessoal x organizacional x versionamento | `memory.service.ts`, triggers de integridade | HTTP + triggers | PASSOU (SQLite) | testes de versão/trigger e isolamento |
 | Governança do conhecimento (fluxo completo) | `governance.service.ts` transacional | HTTP concorrência e transições | PASSOU (SQLite) | aprovação/publicação única, revisão independente |
 | Governança — interface administrativa | `/governanca` + `GovernanceManager` | build frontend | PASSOU (build) | rota gerada no build; **não validada visualmente em navegador** |
 | Auditoria/exclusões — interface | `/auditoria` + `AuditManager` | build frontend | PASSOU (build) | rota gerada no build; **não validada visualmente** |
-| Privacy Guard em documentos e chat | `privacy.service.ts` + `documents` + `chat` | unitário + HTTP | PASSOU | CPF/e-mail não persistidos em claro |
+| Privacy Guard em documentos e chat (inclusive histórico antigo) | `privacy.service.ts` + `documents` + `chat` | unitário + HTTP + stage06.chat.privacy | PASSOU | CPF/CNPJ/telefone/e-mail mascarados antes do RAG/modelo, inclusive no histórico antigo; leitura mascara sem apagar do banco |
 | Prompt injection / proteção LLM | Prompt restritivo, trechos como dados, sem mistura de escopo | stage06.security | PASSOU (estrutura); resistência do modelo não medida | teste de estrutura do prompt |
 | Criptografia e rotação de chaves | HMAC + AES-GCM independentes, keyring por versão, fail-closed | stage055 | PASSOU | ausência de chave antiga bloqueia |
 | Falha do modelo não derruba o backend | `RagService.generate` captura erro; `LlmService` com semáforo/timeout | stage055 + stage06 | PASSOU | retorno de mensagem de erro controlada |
 | Memória pessoal no chat com organização | Seletor de org + reset de conversa; backend valida membership | build frontend + HTTP RAG | PASSOU (backend); frontend não validado em navegador | testes de isolamento RAG |
 | Migrações em banco novo | 12 migrações SQLite | `migrate deploy` | PASSOU | saída do comando com 12/12 |
 | Atualização de banco existente | Validação anterior em cópia `.dev/tributai.db` | `migrate deploy` | PASSOU (etapa 05.5) | relatório 05 seção 5 |
-| CI | `.github/workflows/ci.yml` + lockfile | — | NÃO EXECUTADO | workflow criado, sem execução comprovada |
+| CI | `.github/workflows/ci.yml` + lockfile | GitHub Actions | PASSOU | run `51971619601`, SHA `e9217844a781d6ac9973e2d89839cad90b7a2767`, dois jobs verdes |
 | PostgreSQL 17 | schema `sqlite` | — | BLOQUEADO | sem PostgreSQL local; schema não suporta |
 | Múltiplas instâncias / carga real | — | — | NÃO VALIDADO | guarantee documentada como dependente do banco |
 | Ollama `qwen2.5:3b` / benchmarks | — | — | BLOQUEADO | modelo indisponível; latência/RAM não medidas |
@@ -129,17 +129,16 @@
 ## 7. Pendências restantes
 
 - Validação visual/navegação das novas telas em navegador (build passou, sem teste de UI).
-- Execução real do workflow de CI no GitHub.
 - Validação em PostgreSQL (requer suporte no schema e ambiente) e testes multi-instância/carga na infraestrutura de referência (4 vCPU/8 GB).
 - Benchmark e qualidade do RAG com `qwen2.5:3b` e `nomic-embed-text`.
 - Decisões jurídicas J-01 a J-11 e eventual conformidade LGPD.
-- Verificação do frontend `npm ci` em ambiente limpo (local usou dependências já instaladas).
+  (resolvido na seção 13: `npm ci` do frontend validado localmente e no CI)
 
 ## 8. Bloqueios externos
 
 - PostgreSQL 17 indisponível (sem `psql`/`pg_isready`; Docker CLI sem daemon) e schema Prisma limitado a SQLite.
 - Modelo `qwen2.5:3b` não disponível no ambiente para benchmarks reais.
-- Execução de CI depende do GitHub Actions após push; resultado não observado nesta sessão.
+  (resolvido na seção 13: CI remoto executado com sucesso)
 - Decisões jurídicas/empresariais pendentes.
 
 ## 9. Riscos conhecidos
@@ -162,7 +161,7 @@
 
 ## 11. Parecer final de prontidão
 
-- **Operação pré-produção em SQLite (backend + frontend buildado): APROVADO COM RESSALVAS** — todos os testes locais passam (81/81), build do frontend passa, migrações aplicam em banco novo; ressalvas: telas novas não observadas em navegador, CI não executado, garantias validadas apenas em SQLite.
+- **Operação pré-produção em SQLite (backend + frontend buildado): APROVADO COM RESSALVAS** — todos os testes locais passam (88/88 após a correção da seção 13), build do frontend passa, migrações aplicam em banco novo e CI remoto verde; ressalvas: telas novas não observadas em navegador, garantias validadas apenas em SQLite.
 - **Pronto para produção: NÃO** — bloqueadores conhecidos: PostgreSQL/multi-instância não validados, Ollama/benchmarks não validados, decisões LGPD/jurídicas pendentes.
 - Conformidade LGPD **não é declarada**.
 
@@ -171,3 +170,45 @@
 - SHAs desta entrega: `2a26ebc533158362b30376490c48cdd6ca814efc` (Etapa 06), `154556a444d303361e09fdb44d2ae9348e9fa9ab` (Etapa 07), `742375dabad5af3ffb347c95bbc52f6215494c69` (Etapa 08).
 - O commit de atualização deste relatório é o HEAD final da `audit/tributai` (confirmado por `git ls-remote origin refs/heads/audit/tributai`).
 - Push remoto confirmado em `audit/tributai`; `main` permanece em `51937986bb03b799473b274d57a99ce3a0878182`.
+
+## 13. Correção final pós-auditoria — CI, isolamento SQLite e Privacy Guard no histórico (2026-12-26)
+
+### 13.1 Causa raiz dos quatro erros de CI
+
+- `backend/tests/integration.test.mjs` usava o caminho fixo `/tmp/scratchpad/fresh.db`. O diretório não existe no runner Ubuntu do GitHub Actions; os quatro testes de trigger falhavam ao abrir o banco (`Error code 14: Unable to open the database file`). O arquivo também não aplicava migrações antes de instanciar o Prisma.
+
+### 13.2 Correção do isolamento SQLite
+
+- `integration.test.mjs` agora cria diretório temporário único com `mkdtempSync(path.join(tmpdir(), 'tributai-triggers-'))`, aplica `prisma migrate deploy` nesse banco antes de instanciar o `PrismaClient`, desconecta no hook `after` e remove o diretório com `rmSync`. `process.on('exit', ...)` garante limpeza em falha.
+- Revisão dos demais arquivos `backend/tests/*.mjs`: `http.integration.test.mjs`, `stage055.unit.test.mjs`, `stage0551.unit.test.mjs` e `stage0552.unit.test.mjs` já usavam `mkdtempSync(tmpdir())`, migrações próprias e cleanup. O novo `stage06.chat.privacy.test.mjs` segue o mesmo padrão. Cada arquivo usa banco SQLite próprio, porta livre própria ou mock isolado; não há dependência de ordem nem de caminho global. A execução paralela do `node --test` permanece habilitada.
+
+### 13.3 Correção do Privacy Guard no histórico do chat
+
+- `backend/src/chat/chat.controller.ts` aplica `PrivacyService.mask` em cada mensagem histórica antes de montar o array `history` enviado ao `RagService.search` e `RagService.generate`, preservando `role` e ordem. O registro no banco não é alterado.
+- Endpoints `GET /chat/conversations` e `GET /chat/conversations/:id` mascaram o conteúdo na leitura para apresentação. Os registros antigos permanecem no banco até exclusão efetiva; não foram apagados do banco.
+- Falha ao persistir mensagens: o erro é registrado em log com tipo e código, sem conteúdo sensível; a resposta ainda é devolvida com `persisted: false` (falha sinalizada, sem sucesso silencioso); nenhum histórico parcial é gravado por falha do `createMany`.
+
+### 13.4 Novos testes
+
+- `backend/tests/stage06.chat.privacy.test.mjs` (7 testes, banco SQLite real, RAG real e LLM mockado determinístico): (A) CPF novo mascarado antes do modelo; (B) e-mail novo mascarado; (C) CPF histórico mascarado; (D) CNPJ histórico; (E) telefone histórico; (F) ordem do histórico; (G) papel das mensagens; (H) dados históricos em claro ausentes do payload do LLM; (I) isolamento por organização; (J) mensagem sem dados sensíveis inalterada; leitura mascara sem apagar do banco; falha de persistência sinalizada.
+
+### 13.5 Resultados locais (ambiente limpo)
+
+- Backend: `npm ci` (implícito no runner; local executado no ambiente atual), `npx prisma generate` OK, `npx tsc -p tsconfig.json` OK, `npm test` **88/88 passando** (38 HTTP + 10 stage0551 + 13 stage055 + 8 stage0552 + 6 stage06.security + 7 stage06.chat.privacy + 4 triggers + 2 smoke).
+- Frontend: `npm ci` OK e `npm run build` OK (15 páginas geradas, `STATUS=0`).
+
+### 13.6 Resultado real do GitHub Actions
+
+- Run `51971619601` no SHA `e9217844a781d6ac9973e2d89839cad90b7a2767` (`audit/tributai`): `status: completed`, `conclusion: success`.
+- Jobs: `Backend (Prisma, TypeScript, testes)` — `conclusion: success`; `Frontend (build Next.js)` — `conclusion: success`.
+- Run anterior `51967752357` no SHA `bd137a53fd8c319a4b21b037176a1a48181ff157`: `conclusion: failure` (quatro testes de trigger por causa do caminho fixo).
+
+### 13.7 Git
+
+- Commit de implementação da correção: `e9217844a781d6ac9973e2d89839cad90b7a2767`.
+- Commit de atualização dos relatórios/documentação é o HEAD final da `audit/tributai`; push normal (sem force push), sem merge, sem deploy.
+- `main` inalterada em `51937986bb03b799473b274d57a99ce3a0878182`.
+
+### 13.8 Pendências restantes
+
+- PostgreSQL/múltiplas instâncias, benchmarks Ollama, telas novas em navegador e decisões jurídicas/LGPD continuam pendentes como registrado nas seções 7 a 9. A conformidade LGPD não é declarada.

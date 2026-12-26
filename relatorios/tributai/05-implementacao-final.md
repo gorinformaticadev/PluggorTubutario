@@ -276,3 +276,15 @@ Resumo: Privacy Guard aplicado no chat; validação de memória e vínculo de `o
 Validação: `prisma generate` OK; backend build OK; **81/81 testes**; frontend `next build` OK; 12 migrações em SQLite novo OK. PostgreSQL e Ollama 3b não validados (bloqueados); CI não executado.
 
 Detalhes, matriz de requisitos e classificação de prontidão em `relatorios/tributai/06-encerramento-tecnico.md`.
+
+## 11. Correção final pós-auditoria — CI, isolamento SQLite e Privacy Guard no histórico (2026-12-26)
+
+- **Causa dos quatro erros de CI:** `backend/tests/integration.test.mjs` usava caminho fixo `/tmp/scratchpad/fresh.db` (diretório inexistente no runner) e não aplicava migrações antes do Prisma; os testes de trigger falharam com `Error code 14: Unable to open the database file`.
+- **Isolamento SQLite:** `integration.test.mjs` passou a usar `mkdtempSync(tmpdir())`, aplicou `migrate deploy` no banco temporário antes do `PrismaClient`, desconecta no `after` e remove o diretório; limpeza também no `exit`. Demais testes revisados e isolados (banco/próprio, portas livres, mocks sem rede, sem dependência de ordem; paralelismo mantido).
+- **Privacy Guard no histórico:** `chat.controller.ts` mascara cada mensagem histórica antes de enviar ao RagService/modelo (preserva papel e ordem, não altera o banco). Endpoints de leitura mascaram na apresentação; registros antigos permanecem no banco até exclusão. Falha de persistência é registrada em log sem conteúdo sensível e retornada com `persisted: false`.
+- **Novos testes:** `backend/tests/stage06.chat.privacy.test.mjs` com 7 testes (CPF/e-mail novos, CPF/CNPJ/telefone históricos, ordem, papel, payload do LLM, isolamento por organização, mensagem sem dado sensível, leitura mascarada sem apagar, falha de persistência sinalizada).
+- **Resultados locais:** backend `npm test` **88/88 passando**; frontend `npm ci` OK e `npm run build` OK.
+- **CI remoto:** run `51971619601` no SHA `e9217844a781d6ac9973e2d89839cad90b7a2767` — Backend e Frontend com `conclusion: success` (run anterior `51967752357` em `bd137a53fd8c319a4b21b037176a1a48181ff157` falhou pelos quatro triggers).
+- **SHA do commit de implementação:** `e9217844a781d6ac9973e2d89839cad90b7a2767`; o commit seguinte (relatórios/documentação) é o HEAD final de `audit/tributai`, com push normal.
+- **`main` inalterada:** `51937986bb03b799473b274d57a99ce3a0878182` (local e remota).
+- Pendências restantes: PostgreSQL/multi-instância, benchmarks Ollama, validação visual das telas em navegador e decisões jurídicas/LGPD (conformidade LGPD não declarada).

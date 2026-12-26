@@ -60,7 +60,8 @@ Valores inteiros malformados de LLM caem no padrão com aviso de log e nunca sã
 - Sessão por cookie `HttpOnly`/`SameSite=Lax`/`Secure` em HTTPS; bcrypt custo 12; bloqueio após 5 falhas, limite de 20 logins/IP/5 min; troca obrigatória de senha; aceite obrigatório dos termos.
 - Verificação de origem em métodos de alteração; cabeçalhos de segurança; `Cache-Control: no-store` em `/api/auth` e `/api/admin`.
 - Autorização no backend em todos os endpoints; isolamento por `userId`/`organizationId`; ADMIN de organização não acessa memória pessoal de terceiros.
-- Privacy Guard mascara CPF, CNPJ, e-mail, telefone, cartão e RG em documentos e nas mensagens/respostas do chat antes de enviar ao modelo e persistir.
+- Privacy Guard mascara CPF, CNPJ, e-mail, telefone, cartão e RG em documentos e nas mensagens/respostas do chat antes de enviar ao modelo e persistir. O histórico carregado do banco também é mascarado em memória antes do RAG/modelo, preservando papel e ordem.
+- **Histórico antigo e retenção:** mensagens gravadas antes do Privacy Guard podem conter dados pessoais em claro no banco. Elas são mascaradas na leitura (contexto do modelo e endpoints `GET /chat/conversations` e `GET /chat/conversations/:id`) e **não são apagadas automaticamente do banco**; a eliminação depende de solicitação de exclusão. Falha ao persistir mensagens é registrada em log sem conteúdo sensível e a resposta retorna `persisted: false`.
 - Prompt do RAG restringe a resposta aos trechos, cita fontes e instrui a tratar os trechos como dados (defesa em profundidade contra prompt injection). Testes verificam a estrutura do prompt; a resistência do modelo não é garantida por si só.
 - Exclusão: solicitação → autorização → claim atômico com token/lease de 5 min → expurgo + verificação + tombstone único + conclusão na mesma transação; retry seguro; falhas técnicas pré-claim e pós-claim persistidas condicionalmente; erros de controle (403/404/409) não são convertidos em falha técnica.
 - Governança: rascunho → submissão → revisão independente → aprovação → publicação; transições condicionais contra concorrência; membership revalidada na transação; rascunhos não visíveis a usuários comuns.
@@ -78,7 +79,8 @@ Valores inteiros malformados de LLM caem no padrão com aviso de log e nunca sã
 - Workflow: `.github/workflows/ci.yml` (backend: `npm ci`, `prisma generate`, build, testes; frontend: `npm ci`, build).
 - Suíte backend: `cd backend && npm test` sobre `dist/` compilado e SQLite temporário real (migrações aplicadas), com injeção determinística de falhas por Proxy/trigger.
 - Build frontend: `cd frontend && npm run build`.
-- O workflow de CI foi criado e ainda **não foi executado** no GitHub nesta entrega; as validações abaixo foram executadas localmente.
+- O workflow de CI foi executado no GitHub Actions (run `51971619601`, SHA `e9217844a781d6ac9973e2d89839cad90b7a2767`) com os jobs Backend e Frontend verdes.
+- Os arquivos de teste usam banco SQLite temporário próprio (`mkdtempSync(tmpdir())`) com migrações aplicadas e cleanup; não dependem de caminho global nem de ordem de execução.
 
 ## 8. Classificação de estado
 
@@ -93,5 +95,5 @@ Valores inteiros malformados de LLM caem no padrão com aviso de log e nunca sã
 | Banco novo e banco existente | Validação SQLite executada |
 | PostgreSQL 17, múltiplas instâncias, carga | **Bloqueado / não validado** (sem ambiente PostgreSQL; schema SQLite) |
 | Ollama com `qwen2.5:3b` / benchmarks | **Bloqueado** (modelo não disponível; não medido) |
-| CI em GitHub Actions | Configurado, **não executado** |
+| CI em GitHub Actions | Executado com sucesso (Backend e Frontend verdes) |
 | LGPD / decisões J-01 a J-11 | **Pendente de decisão jurídica/empresarial**; conformidade não declarada |
