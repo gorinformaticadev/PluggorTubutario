@@ -198,3 +198,67 @@ Sem alteração de schema ou novas migrações nesta etapa.
 
 - Branch `audit/tributai`; commit e push normal somente nessa branch (sem force push).
 - `main` inalterada; sem merge; sem deploy.
+
+## 9. Etapa 05.5.2 — fechamento do tratamento de falhas antes do claim (2026-12-26)
+
+- **HEAD base:** `e1a4017a04035d24c36a803f5dad79cdb2c57a7d`
+- **SHA real do commit de implementação:** `22c5f27af22747b33229b484effe9696ec014508`
+- **HEAD final:** commit do relatório seguinte na branch `audit/tributai` (este relatório referencia o commit de implementação `22c5f27`).
+- **`main` de referência:** `51937986bb03b799473b274d57a99ce3a0878182` (inalterada)
+
+### 9.1 Problema identificado
+
+Em `processAttempt`, a busca inicial, a autorização preliminar e o `claim()` ficavam fora do `try/catch`. Falha técnica nessas etapas podia deixar a solicitação em `pending` sem `lastError` coerente, ou ser engolida por `requestDeletion()` sem classificação entre erro de controle (403/404/409) e falha de infraestrutura. O teste G1 anterior cobria referência criptográfica inválida, mas não falha técnica no `claim`.
+
+### 9.2 Causa técnica
+
+- `processAttempt` só tratava exceções da transação de expurgo; `findUnique`, `authorizeByRequest` e `claim` propagavam sem persistência de falha.
+- `requestDeletion` capturava qualquer exceção não-Forbidden apenas com log e retornava o estado persistido, sem distinguir falha técnica de controle.
+- `processRequest` também buscava e autorizava fora de tratamento técnico.
+- Não havia atualização condicional específica para falha pré-claim respeitando o lease de outra execução.
+
+### 9.3 Solução
+
+- `processAttempt` separado em três fases:
+  1. **Antes do claim** (`findUnique`, integridade, `authorizeByRequest`): `ForbiddenException`/`NotFoundException` propagam sem alterar estado; erro técnico chama `recordPreClaimFailure` e é relançado.
+  2. **Claim** (`updateMany` atômico): `ConflictException` não altera estado; erro técnico chama `recordPreClaimFailure` e é relançado.
+  3. **Expurgo transacional**: mantém rollback, confirmação de token, releaseClaim em erro de autorização e gravação condicional de `failed` pós-claim, com proteção contra falha de persistência.
+- `recordPreClaimFailure`: atualização condicional com as mesmas condições de elegibilidade do claim (`pending`, `failed`, `processing` abandonado ou com `processingStartedAt` nulo), grava `status=failed`, `lastError` sanitizado e limpa `processingToken`/`processingStartedAt`; nunca toca `processing` ativo concorrente nem `completed`; `attempts` não é incrementado sem claim. Registra auditoria `deletion.failed` com `metadata.stage='pre_claim'` e `resourceId=requestId`. Se o próprio banco impedir a persistência, registra log de erro sem afirmar que a falha foi persistida.
+- `processRequest`: falha técnica na busca inicial ou na autorização preliminar também chama `recordPreClaimFailure`; `ForbiddenException`/`ConflictException`/`NotFoundException` não são registradas como falha técnica.
+- `requestDeletion`: usa `isControlFlowError` para propagar erros de controle; falhas técnicas já tratadas em `processAttempt` são registradas em log e retornam o estado persistido; não há catch vazio.
+- `releaseClaim` mantém atualização condicional por `processingToken`; falha ao restaurar o claim é logada e a recuperação ocorre por retry/lease. Falha ao persistir pós-claim também é logada sem esconder o erro original.
+- Verificação de segurança/concorrência: decremento de `attempts` só ocorre em `releaseClaim` após claim próprio; `recordPreClaimFailure` não incrementa `attempts`; nenhuma atualização limpa `processingToken` de execução ativa; tombstone continua único por `deletionRequestId`; purge e auditoria permanecem na mesma transação.
+
+### 9.4 Arquivos alterados
+
+- `backend/src/deletion/deletion.service.ts`
+- `backend/tests/stage0552.unit.test.mjs` (novo)
+- `relatorios/tributai/05-implementacao-final.md`
+
+Sem alteração de schema, migrações ou frontend.
+
+### 9.5 Testes executados e resultados reais
+
+- `npx prisma generate`: OK (Prisma Client 6.19.3).
+- TypeScript + build backend (`tsc -p tsconfig.json`): OK.
+- `npm test` em `backend/`: **71/71 passando**.
+  - `tests/stage0552.unit.test.mjs`: **8/8** — A/F falha no `updateMany` do claim com persistência condicional e retry; B/F falha no `findUnique` inicial em `processRequest`; B2/F falha no `findUnique` do `processAttempt` em `requestDeletion`; C/F falha na consulta de membership na autorização preliminar e confirmação de que 403 não vira falha técnica; D duas execuções concorrentes com falha técnica em uma delas e um único tombstone; E conflito de claim sem alteração de estado/auditoria e recuperação de lease abandonado; G falha técnica no claim não sobrescreve `processingToken` ativo; G2 banco indisponível impede persistir a falha, estado anterior permanece e retry conclui.
+  - `tests/http.integration.test.mjs`: **34/34**.
+  - `tests/stage0551.unit.test.mjs`: **10/10**.
+  - `tests/stage055.unit.test.mjs`: **13/13**.
+  - `tests/integration.test.mjs`: **4/4**.
+  - `tests/smoke.test.mjs`: **2/2**.
+- Em cada cenário 05.5.2 foram verificados: `status`, `attempts`, `lastError`, `processingToken`, `processingStartedAt`, tombstone, existência do recurso e auditoria. Os testes usam SQLite temporário real; falhas de infraestrutura são injetadas com proxy sobre o Prisma real apenas nos métodos específicos, mantendo persistência real.
+
+### 9.6 Limitações
+
+- Se o banco estiver indisponível e impedir também a persistência da falha, o estado anterior não é alterado e a falha não pode ser registrada. A recuperação depende de retry ou do lease de 5 minutos; o sistema registra apenas log e não afirma que a falha foi persistida.
+- Garantias validadas em SQLite; comportamento em banco remoto/múltiplas instâncias depende do isolamento do banco e não foi testado.
+- Nenhum workflow de CI foi executado ou comprovado.
+- Conformidade LGPD não é declarada; decisões jurídicas J-01 a J-11 pendentes.
+- Sem benchmark Ollama/RAG; frontend não alterado/buildado.
+
+### 9.7 Git
+
+- Branch `audit/tributai`; commit de implementação `22c5f27af22747b33229b484effe9696ec014508` e commit deste relatório em seguida, com push normal (sem force push).
+- `main` inalterada; sem merge; sem deploy.
