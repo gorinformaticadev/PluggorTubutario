@@ -262,3 +262,17 @@ Sem alteração de schema, migrações ou frontend.
 
 - Branch `audit/tributai`; commit de implementação `22c5f27af22747b33229b484effe9696ec014508` e commit deste relatório em seguida, com push normal (sem force push).
 - `main` inalterada; sem merge; sem deploy.
+
+## 10. Etapas 06, 07 e 08 — segurança, frontend, CI e documentação (2026-12-26)
+
+- **HEAD base:** `4318f0d72debd0f84b847056d59de215e7360044`
+- **Etapa 06 (backend):** `2a26ebc533158362b30376490c48cdd6ca814efc`
+- **Etapa 07 (frontend):** `154556a444d303361e09fdb44d2ae9348e9fa9ab`
+- **Etapa 08 (CI, lockfile, docs e relatórios):** commit na branch `audit/tributai` (verificar `git rev-parse HEAD`)
+- **`main` de referência:** `51937986bb03b799473b274d57a99ce3a0878182` (inalterada)
+
+Resumo: Privacy Guard aplicado no chat; validação de memória e vínculo de `originOrgId`; correção de vazamento de rascunhos na listagem de governança; validação de membership, entradas de exclusão e auditoria; novas telas `/governanca`, `/auditoria`, memória organizacional e seletor de organização no chat; workflow de CI; documentação operacional em `docs/OPERACAO-SEGURANCA.md`.
+
+Validação: `prisma generate` OK; backend build OK; **81/81 testes**; frontend `next build` OK; 12 migrações em SQLite novo OK. PostgreSQL e Ollama 3b não validados (bloqueados); CI não executado.
+
+Detalhes, matriz de requisitos e classificação de prontidão em `relatorios/tributai/06-encerramento-tecnico.md`.

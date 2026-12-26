@@ -1,0 +1,97 @@
+# TributAI — Operação, Segurança e Governança
+
+Documento operacional consolidado. Ele separa o que está **implementado e testado em SQLite**, o que está **parcialmente validado** e o que está **bloqueado ou pendente**. Conformidade LGPD **não** é declarada neste documento.
+
+## 1. Arquitetura
+
+- **Backend:** NestJS 11 + Prisma 6.19.3 + SQLite (`backend/`).
+- **Frontend:** Next.js 14 + TypeScript (`frontend/`).
+- **IA local:** Ollama (`qwen2.5:*`, embeddings opcionais com `nomic-embed-text`); sem APIs pagas.
+- **Módulos:** Auth, Organizations, Memory, Audit, Deletion, Llm, Rag, Privacy, Governance, Documents, Admin, Updates, Backup, Health.
+- **Implantação:** `install.sh`, systemd, Nginx, Certbot (`deploy/`, `scripts/`, `docs/INSTALACAO.md`).
+
+Fluxo RAG: documentos e links (com proteção SSRF) passam pelo Privacy Guard, são divididos em trechos e indexados; a busca é lexical BM25 em português com embeddings opcionais. Sem organização selecionada na conversa, somente documentos globais são usados. A conversa vinculada a uma organização usa os documentos dessa organização e os globais.
+
+## 2. Variáveis de ambiente
+
+| Variável | Padrão / regra | Uso |
+|---|---|---|
+| `DATABASE_URL` | obrigatória | conexão SQLite do Prisma |
+| `NODE_ENV` | — | em `production` exige chaves de exclusão válidas |
+| `HOST` / `PORT` | `127.0.0.1` / `3001` | bind do backend |
+| `OLLAMA_URL` | `http://127.0.0.1:11434` | endpoint do Ollama |
+| `OLLAMA_MODEL` | `qwen2.5:3b` | modelo de chat |
+| `OLLAMA_EMBED_MODEL` | vazio (desativado) | modelo de embeddings (ex.: `nomic-embed-text`) |
+| `LLM_MAX_CONCURRENCY` | `2` (mín. 1) | semáforo LLM |
+| `LLM_MAX_QUEUE` | `10` (mín. 0) | fila do semáforo LLM |
+| `LLM_TIMEOUT_MS` | `60000` generate / `240000` chat | timeout do modelo |
+| `LLM_EMBED_TIMEOUT_MS` | `30000` | timeout de embeddings |
+| `DELETION_HMAC_KEY` | mín. 32 caracteres; obrigatória em produção | pseudonimização do sujeito |
+| `DELETION_ACTIVE_KEY_VERSION` | `hmac-sha256-v1` | versão ativa da chave HMAC |
+| `DELETION_HMAC_KEY_<VERSION>` | opcional | keyring para rotação HMAC |
+| `DELETION_ENCRYPTION_KEY` | mín. 32 caracteres; obrigatória em produção | criptografia de `subjectRef` (AES-256-GCM) |
+| `DELETION_ACTIVE_ENCRYPTION_KEY_VERSION` | `aes-256-gcm-v1` | versão ativa da chave de criptografia |
+| `DELETION_ENCRYPTION_KEY_<VERSION>` | opcional | keyring para rotação de criptografia |
+| `SESSION_TTL_HOURS` / `SESSION_IDLE_MINUTES` | `8` / `60` | sessão |
+| `LINK_MAX_PAGES` / `LINK_MAX_CHARS` / `LINK_PAGE_CHARS` | `18` / `150000` / `12000` | leitura de links |
+
+Valores inteiros malformados de LLM caem no padrão com aviso de log e nunca são aceitos parcialmente. Chave de versão declarada e ausente no keyring causa falha explícita (fail-closed), sem fallback silencioso para a chave ativa.
+
+## 3. Banco de dados e migrações
+
+- SQLite via Prisma; migrações em `backend/prisma/migrations/` (12 migrações; a mais recente adiciona lease/token e unicidade de tombstone).
+- Aplicar: `cd backend && npx prisma migrate deploy`.
+- Triggers SQLite tornam `AuditEvent` append-only e garantem consistência de `MemoryVersion`/`MemorySource`.
+- **PostgreSQL não é suportado pelo schema atual (`provider = "sqlite"`)** e não foi validado. Testes em SQLite não comprovam comportamento PostgreSQL, locks ou múltiplas instâncias.
+
+## 4. Criptografia e gestão de chaves
+
+- Chaves HMAC e de criptografia são independentes; mínimo de 32 caracteres; em produção o backend falha ao iniciar sem elas.
+- `subjectRef` usa AES-256-GCM com IV e tag de autenticação; `subjectHash` usa HMAC-SHA256 com versão declarada.
+- **Backup e recuperação (procedimento operacional, sem segredos no Git):**
+  1. Guarde `DELETION_HMAC_KEY*` e `DELETION_ENCRYPTION_KEY*` em cofre de segredos separado do banco e dos backups.
+  2. O backup de operação (`scripts/backup.sh`) inclui configuração; trate o arquivo como material sensível (permissão 600, acesso restrito).
+  3. Para restaurar, reponha o banco e o keyring correspondente à mesma versão/data. Sem a chave de uma versão declarada, solicitações antigas com aquela versão não podem ser processadas nem validadas (fail-closed) — esse é o comportamento esperado.
+  4. Rotação: adicione a nova chave como `DELETION_*_KEY_<VERSAO>`, troque a versão ativa, mantenha a chave antiga no keyring até o esgotamento das solicitações antigas e então remova-a.
+- Nunca registre chaves em logs, relatórios ou commits.
+
+## 5. Segurança e governança
+
+- Sessão por cookie `HttpOnly`/`SameSite=Lax`/`Secure` em HTTPS; bcrypt custo 12; bloqueio após 5 falhas, limite de 20 logins/IP/5 min; troca obrigatória de senha; aceite obrigatório dos termos.
+- Verificação de origem em métodos de alteração; cabeçalhos de segurança; `Cache-Control: no-store` em `/api/auth` e `/api/admin`.
+- Autorização no backend em todos os endpoints; isolamento por `userId`/`organizationId`; ADMIN de organização não acessa memória pessoal de terceiros.
+- Privacy Guard mascara CPF, CNPJ, e-mail, telefone, cartão e RG em documentos e nas mensagens/respostas do chat antes de enviar ao modelo e persistir.
+- Prompt do RAG restringe a resposta aos trechos, cita fontes e instrui a tratar os trechos como dados (defesa em profundidade contra prompt injection). Testes verificam a estrutura do prompt; a resistência do modelo não é garantida por si só.
+- Exclusão: solicitação → autorização → claim atômico com token/lease de 5 min → expurgo + verificação + tombstone único + conclusão na mesma transação; retry seguro; falhas técnicas pré-claim e pós-claim persistidas condicionalmente; erros de controle (403/404/409) não são convertidos em falha técnica.
+- Governança: rascunho → submissão → revisão independente → aprovação → publicação; transições condicionais contra concorrência; membership revalidada na transação; rascunhos não visíveis a usuários comuns.
+- Interfaces frontend: `/governanca` (drafts, submissão, aprovação, rejeição, publicação, arquivamento), `/auditoria` (solicitações de exclusão, reprocessamento e eventos), `/memoria` (memória pessoal e organizacional), chat com seleção de organização (trocar a organização inicia nova conversa).
+
+## 6. Operação, logs e diagnóstico
+
+- Logs do backend via `journalctl -u tributai-backend`; instalação em `/opt/tributai/logs/install.log`.
+- `scripts/diagnose.sh` verifica serviços, API, banco, Ollama, backup e HTTPS.
+- Falhas de banco que impeçam persistir a própria falha de exclusão ficam apenas em log; o estado anterior permanece e a recuperação ocorre por retry ou pelo lease de 5 minutos.
+- Se o Ollama estiver indisponível, o chat retorna mensagem de erro de comunicação e o backend continua ativo; sem trechos relevantes, o chat não chama o modelo e informa ausência de informação.
+
+## 7. CI e testes
+
+- Workflow: `.github/workflows/ci.yml` (backend: `npm ci`, `prisma generate`, build, testes; frontend: `npm ci`, build).
+- Suíte backend: `cd backend && npm test` sobre `dist/` compilado e SQLite temporário real (migrações aplicadas), com injeção determinística de falhas por Proxy/trigger.
+- Build frontend: `cd frontend && npm run build`.
+- O workflow de CI foi criado e ainda **não foi executado** no GitHub nesta entrega; as validações abaixo foram executadas localmente.
+
+## 8. Classificação de estado
+
+| Item | Estado |
+|---|---|
+| Backend autenticação/autorização/isolamento | Implementado e testado (SQLite) |
+| Memória pessoal/organizacional e versionamento | Implementado e testado (SQLite) |
+| Governança de conhecimento (backend + frontend) | Implementado e testado (SQLite); frontend buildado |
+| Exclusão, tombstones, lease e falhas | Implementado e testado (SQLite) |
+| Privacy Guard e prompt injection (estrutura do prompt) | Implementado e testado (unitário/HTTP) |
+| Rotação/fail-closed de chaves | Implementado e testado (unitário/HTTP) |
+| Banco novo e banco existente | Validação SQLite executada |
+| PostgreSQL 17, múltiplas instâncias, carga | **Bloqueado / não validado** (sem ambiente PostgreSQL; schema SQLite) |
+| Ollama com `qwen2.5:3b` / benchmarks | **Bloqueado** (modelo não disponível; não medido) |
+| CI em GitHub Actions | Configurado, **não executado** |
+| LGPD / decisões J-01 a J-11 | **Pendente de decisão jurídica/empresarial**; conformidade não declarada |
