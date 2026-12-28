@@ -1,0 +1,93 @@
+{
+  "generatedAt": "2026-12-28T19:16:33.130Z",
+  "levels": [
+    {
+      "level": 5,
+      "users": 5,
+      "iterations": 8,
+      "elapsedMs": 1391,
+      "total": 160,
+      "success": 160,
+      "httpErrors": 0,
+      "internalErrors": 0,
+      "timeouts": 0,
+      "avgLatencyMs": 37,
+      "p50Ms": 24,
+      "p95Ms": 195,
+      "p99Ms": 276,
+      "minMs": 5,
+      "maxMs": 391,
+      "memoryBeforeMb": {
+        "A": 113,
+        "B": 112
+      },
+      "memoryAfterMb": {
+        "A": 97,
+        "B": 117
+      },
+      "pgConnectionsBefore": 5,
+      "pgConnectionsAfter": 15
+    },
+    {
+      "level": 10,
+      "users": 10,
+      "iterations": 8,
+      "elapsedMs": 1379,
+      "total": 320,
+      "success": 320,
+      "httpErrors": 0,
+      "internalErrors": 0,
+      "timeouts": 0,
+      "avgLatencyMs": 39,
+      "p50Ms": 27,
+      "p95Ms": 87,
+      "p99Ms": 236,
+      "minMs": 5,
+      "maxMs": 297,
+      "memoryBeforeMb": {
+        "A": 98,
+        "B": 118
+      },
+      "memoryAfterMb": {
+        "A": 111,
+        "B": 98
+      },
+      "pgConnectionsBefore": 15,
+      "pgConnectionsAfter": 24
+    },
+    {
+      "level": 20,
+      "users": 20,
+      "iterations": 8,
+      "elapsedMs": 2240,
+      "total": 640,
+      "success": 640,
+      "httpErrors": 0,
+      "internalErrors": 0,
+      "timeouts": 0,
+      "avgLatencyMs": 64,
+      "p50Ms": 44,
+      "p95Ms": 168,
+      "p99Ms": 387,
+      "minMs": 4,
+      "maxMs": 539,
+      "memoryBeforeMb": {
+        "A": 113,
+        "B": 100
+      },
+      "memoryAfterMb": {
+        "A": 122,
+        "B": 118
+      },
+      "pgConnectionsBefore": 24,
+      "pgConnectionsAfter": 37
+    },
+    {
+      "killResult": {
+        "instanceKilled": "A",
+        "instanceBHealthStatus": 200,
+        "instanceBHealthOk": true
+      }
+    }
+  ]
+}

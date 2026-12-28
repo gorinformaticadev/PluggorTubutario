@@ -28,7 +28,7 @@ jobs:
       - run: npm test
 
   backend-postgresql:
-    name: Backend (PostgreSQL 17, migrations e 20 testes)
+    name: Backend (PostgreSQL 17, migrations e testes HTTP multi-instância)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -83,7 +83,7 @@ jobs:
           DATABASE_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/tributai_pg_test
           PG_TEST_ADMIN_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/postgres
         run: node scripts/run-pg-tests.mjs
-      - name: Executar homologação HTTP multi-instância PostgreSQL 17
+      - name: Executar homologação HTTP multi-instância PostgreSQL 17 (25 testes, inclui SIGKILL)
         env:
           TRIBUTAI_PG_TEST: "1"
           PG_TEST_ALLOWED_HOSTS: "127.0.0.1,localhost"

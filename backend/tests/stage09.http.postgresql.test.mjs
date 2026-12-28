@@ -988,6 +988,156 @@ test('HTTP PG: reinicialização da instância A preserva sessão e dados compar
   assert.equal(stillB.status, 200);
 });
 
+async function killHard(child) {
+  if (!child || child.exitCode !== null) return;
+  await new Promise((resolve) => {
+    let done = false;
+    const finish = () => { if (done) return; done = true; resolve(); };
+    child.once('exit', finish);
+    try { child.kill('SIGKILL'); } catch { finish(); return; }
+    setTimeout(finish, 2000);
+  });
+}
+
+test('HTTP PG: SIGKILL da instância A deixa a instância B operacional', { skip: !RUN }, async () => {
+  const before = await fetchWithRetry(`${baseB}/api/health`);
+  assert.equal(before.status, 200);
+
+  const oldPid = serverA.pid;
+  await killHard(serverA);
+  serverA = null;
+  assert.ok(true);
+
+  // Instância B continua atendendo após a morte abrupta de A.
+  const after = await fetchWithRetry(`${baseB}/api/health`);
+  assert.equal(after.status, 200);
+
+  const restarted = await startServer('A-sigkill');
+  serverA = restarted.child;
+  portA = restarted.port;
+  baseA = restarted.base;
+  assert.notEqual(serverA.pid, oldPid);
+  assert.equal((await fetchWithRetry(`${baseA}/api/health`)).status, 200);
+});
+
+test('HTTP PG: lease abandonado após SIGKILL é recuperado pela instância B', { skip: !RUN }, async () => {
+  const cA = await login(seeded.userA.phone);
+  const createRes = await req(baseA, 'POST', '/memory/user', cA, { content: 'memoria sigkill lease' });
+  assert.equal(createRes.status, 201);
+  const mem = await createRes.json();
+  const trig = `trg_http_sigkill_${Date.now()}`;
+
+  try {
+    await createFailDeleteTrigger(trig, 'UserMemory', mem.id);
+    const delRes = await req(baseA, 'POST', '/deletion/request', cA, {
+      subjectType: 'user_memory',
+      subjectId: mem.id,
+    });
+    assert.equal(delRes.status, 201);
+    const del = await delRes.json();
+    assert.equal(del.status, 'failed');
+
+    await dropFailDeleteTrigger(trig, 'UserMemory');
+    // Simula lease abandonado deixado por uma instância morta abruptamente.
+    await prisma.deletionRequest.update({
+      where: { id: del.id },
+      data: {
+        status: 'processing',
+        processingStartedAt: new Date(Date.now() - 10 * 60 * 1000),
+        processingToken: 'stale-token-sigkill',
+      },
+    });
+
+    // Encerra abruptamente a instância A enquanto o lease está abandonado.
+    await killHard(serverA);
+    serverA = null;
+
+    // Instância B recupera o lease e conclui sem duplicidade.
+    const retry = await req(baseB, 'POST', `/deletion/requests/${del.id}/process`, cA);
+    assert.ok(retry.ok, `instância B deveria recuperar, status=${retry.status}`);
+    const body = await retry.json();
+    assert.equal(body.status, 'completed');
+    assert.equal(await prisma.userMemory.count({ where: { id: mem.id } }), 0);
+    assert.equal(await prisma.deletionTombstone.count({ where: { deletionRequestId: del.id } }), 1);
+
+    const restarted = await startServer('A-sigkill-lease');
+    serverA = restarted.child;
+    portA = restarted.port;
+    baseA = restarted.base;
+    assert.equal((await fetchWithRetry(`${baseA}/api/health`)).status, 200);
+  } finally {
+    await dropFailDeleteTrigger(trig, 'UserMemory');
+  }
+});
+
+test('HTTP PG: sessão permanece válida após reinício abrupto e não duplica processamento', { skip: !RUN }, async () => {
+  const cA = await login(seeded.userA.phone);
+  const memRes = await req(baseA, 'POST', '/memory/user', cA, { content: 'antes do sigkill' });
+  assert.equal(memRes.status, 201);
+  const mem = await memRes.json();
+
+  const delRes = await req(baseA, 'POST', '/deletion/request', cA, {
+    subjectType: 'user_memory',
+    subjectId: mem.id,
+  });
+  assert.equal(delRes.status, 201);
+  const del = await delRes.json();
+  assert.equal(del.status, 'completed');
+  const tombstonesBefore = await prisma.deletionTombstone.count({ where: { deletionRequestId: del.id } });
+  assert.equal(tombstonesBefore, 1);
+
+  // Mata a instância A abruptamente e reinicia.
+  await killHard(serverA);
+  serverA = null;
+  const restarted = await startServer('A-sigkill-sessao');
+  serverA = restarted.child;
+  portA = restarted.port;
+  baseA = restarted.base;
+
+  // Sessão continua válida na instância B e na reiniciada.
+  assert.equal((await req(baseB, 'GET', '/auth/me', cA)).status, 200);
+  assert.equal((await req(baseA, 'GET', '/auth/me', cA)).status, 200);
+
+  // Reprocessar não duplica tombstone.
+  const again = await req(baseB, 'POST', `/deletion/requests/${del.id}/process`, cA);
+  assert.ok(again.ok);
+  const againBody = await again.json();
+  assert.equal(againBody.status, 'completed');
+  assert.equal(await prisma.deletionTombstone.count({ where: { deletionRequestId: del.id } }), 1);
+});
+
+test('HTTP PG: governança em andamento sob SIGKILL não corrompe estado e B conclui', { skip: !RUN }, async () => {
+  const cA = await login(seeded.userA.phone);
+  const cAdmin = await login(seeded.adminOrg.phone);
+
+  const draftRes = await req(baseA, 'POST', '/governance/draft', cA, {
+    orgId: seeded.org1.id,
+    title: 'Governanca SIGKILL HTTP',
+    content: 'conteudo sigkill',
+  });
+  assert.equal(draftRes.status, 201);
+  const draft = await draftRes.json();
+  assert.equal((await req(baseA, 'POST', `/governance/submit/${draft.id}`, cA)).status, 201);
+
+  // Encerra abruptamente a instância A durante a aprovação/publicação.
+  await killHard(serverA);
+  serverA = null;
+
+  // Instância B conclui a aprovação e a publicação sem duplicar versões.
+  assert.equal((await req(baseB, 'POST', `/governance/approve/${draft.id}`, cAdmin)).status, 201);
+  assert.equal((await req(baseB, 'POST', `/governance/publish/${draft.id}`, cAdmin)).status, 201);
+  const published = await prisma.sharedKnowledge.findUnique({ where: { id: draft.id } });
+  assert.equal(published.status, 'published');
+  assert.equal(await prisma.knowledgeVersion.count({ where: { knowledgeId: draft.id, changeType: 'approve' } }), 1);
+  assert.equal(await prisma.knowledgeVersion.count({ where: { knowledgeId: draft.id, changeType: 'publish' } }), 1);
+
+  const restarted = await startServer('A-sigkill-gov');
+  serverA = restarted.child;
+  portA = restarted.port;
+  baseA = restarted.base;
+  assert.equal((await fetchWithRetry(`${baseA}/api/health`)).status, 200);
+});
+
 test('HTTP PG: migrations sem pendências e triggers de integridade ativos', { skip: !RUN }, async () => {
   const out = execFileSync(
     process.execPath,

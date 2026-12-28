@@ -6,7 +6,9 @@ import {
 } from './pg-test-utils.mjs';
 
 const BACKEND = path.resolve('.');
-const MIN_HTTP_TESTS = Number(process.env.PG_HTTP_MIN_TESTS || 20);
+// Quantidade esperada de testes HTTP multi-instância. Fixada deliberadamente:
+// não pode ser reduzida por variável de ambiente. Altere apenas com mudança documentada.
+const MIN_HTTP_TESTS = 25;
 
 if (process.env.TRIBUTAI_PG_TEST !== '1') {
   console.error('ERRO: TRIBUTAI_PG_TEST=1 é obrigatório para executar a homologação HTTP PostgreSQL.');
