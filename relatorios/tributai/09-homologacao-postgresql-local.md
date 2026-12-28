@@ -128,7 +128,7 @@ Validações executadas:
 3. Criada migration incremental de triggers (`20261226164100_integrity_triggers`) com funções PL/pgSQL equivalentes aos triggers do SQLite.
 4. Adicionado `backend/generated/` ao `.gitignore`.
 5. Criada suíte PostgreSQL `backend/tests/stage09.postgresql.test.mjs` (20 testes, autocontida: gera cliente e aplica migrações em banco vazio).
-6. Criado worker independente `backend/tests/stage09.pg-worker.mjs` para simular instâncias separadas.
+6. Criado worker independente `backend/tests/workers/stage09.pg-worker.mjs` para simular instâncias separadas.
 7. Schema e migrations SQLite permanecem inalterados.
 
 ## 12. Arquivos modificados
@@ -139,7 +139,7 @@ Validações executadas:
 - `backend/prisma/postgresql/migrations/20261226164100_integrity_triggers/migration.sql` (novo).
 - `backend/prisma/postgresql/migrations/migration_lock.toml` (novo).
 - `backend/tests/stage09.postgresql.test.mjs` (novo).
-- `backend/tests/stage09.pg-worker.mjs` (novo).
+- `backend/tests/workers/stage09.pg-worker.mjs` (novo).
 - `relatorios/tributai/09-homologacao-postgresql-local.md` (novo).
 - `docs/OPERACAO-SEGURANCA.md` (atualizado).
 
@@ -153,7 +153,7 @@ Validações executadas:
 ## 14. Testes de multi-instância
 
 - Simulação 1: dois `PrismaClient` independentes no mesmo banco, executando `DeletionService` em paralelo (`Promise.allSettled`): um conclui, o outro recebe conflito; estado final consistente (completed, 1 tombstone, recurso removido).
-- Simulação 2: dois processos Node independentes (`stage09.pg-worker.mjs`) conectados ao mesmo PostgreSQL, processando a mesma solicitação de exclusão: pelo menos um conclui; estado final consistente.
+- Simulação 2: dois processos Node independentes (`backend/tests/workers/stage09.pg-worker.mjs`) conectados ao mesmo PostgreSQL, processando a mesma solicitação de exclusão: pelo menos um conclui; estado final consistente.
 - Limitação: não foram executados dois servidores HTTP NestJS completos contra PostgreSQL, porque o backend de produção usa o cliente Prisma gerado para SQLite. A simulação foi feita no nível de serviço/banco, sem alterar a arquitetura de produção.
 
 ## 15. Testes de isolamento

@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 const BACKEND = path.resolve('.');
 process.chdir(BACKEND);
 
-const PG_URL = process.env.PG_URL;
+const PG_URL = process.env.DATABASE_URL;
 const REQUEST_ID = process.env.REQUEST_ID;
 const ACTOR_ID = process.env.ACTOR_ID;
 
@@ -14,8 +14,9 @@ if (!PG_URL || !REQUEST_ID || !ACTOR_ID) {
   process.exit(1);
 }
 
-async function main() {  try {
-    execFileSync(process.execPath, ['node_modules/prisma/build/index.js', 'generate', '--schema', 'prisma/postgresql/schema.prisma'], { cwd: BACKEND, stdio: 'ignore' });
+async function main() {
+  try {
+    execFileSync(process.execPath, ['node_modules/prisma/build/index.js', 'generate', '--schema', 'prisma/postgresql/schema.prisma'], { cwd: BACKEND, env: process.env, stdio: 'ignore' });
   } catch {}
 
   const { PrismaClient } = await import(pathToFileURL(path.resolve(BACKEND, 'generated/postgresql/index.js')).href);

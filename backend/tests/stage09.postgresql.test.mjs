@@ -2,34 +2,60 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
+import {
+  assertSafeTestDatabase,
+  assertSameServer,
+  quotePgIdent,
+} from '../scripts/pg-test-utils.mjs';
 
 const RUN = process.env.TRIBUTAI_PG_TEST === '1';
 const BACKEND = path.resolve('.');
-const PSQL = 'C:/Program Files/PostgreSQL/17/bin/psql.exe';
-const PG_DB = 'tributai_pg_test';
-const PG_URL = `postgresql://tributai_test:tributai_test@127.0.0.1:55432/${PG_DB}`;
-
+const PG_URL = process.env.DATABASE_URL || '';
 let prisma = null;
+let target = null;
+let admin = null;
 
-function psqlExec(sql) {
-  execFileSync(PSQL, ['-h', '127.0.0.1', '-p', '55432', '-U', 'postgres', '-c', sql], { stdio: 'ignore' });
+if (RUN) {
+  target = assertSafeTestDatabase(PG_URL, { role: 'target' });
+  if (process.env.PG_TEST_ADMIN_URL) {
+    admin = assertSafeTestDatabase(process.env.PG_TEST_ADMIN_URL, { role: 'admin' });
+    assertSameServer(target, admin);
+  }
+}
+
+function runPrisma(args, extraEnv = {}) {
+  return execFileSync(process.execPath, ['node_modules/prisma/build/index.js', ...args], {
+    cwd: BACKEND,
+    env: { ...process.env, DATABASE_URL: PG_URL, ...extraEnv },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf8',
+  });
 }
 
 if (RUN) {
   before(async () => {
-    try { psqlExec(`DROP DATABASE IF EXISTS ${PG_DB};`); } catch {}
-    psqlExec(`CREATE DATABASE ${PG_DB} OWNER tributai_test;`);
-    execFileSync(process.execPath, ["node_modules/prisma/build/index.js", "generate", "--schema", "prisma/postgresql/schema.prisma"], {
-      cwd: BACKEND,
-      env: { ...process.env, DATABASE_URL: PG_URL },
-      stdio: "ignore",
-    });
-    execFileSync(process.execPath, ['node_modules/prisma/build/index.js', 'migrate', 'deploy', '--schema', 'prisma/postgresql/schema.prisma'], {
-      cwd: BACKEND,
-      env: { ...process.env, DATABASE_URL: PG_URL },
-      stdio: 'ignore',
-    });
+    runPrisma(['generate', '--schema', 'prisma/postgresql/schema.prisma']);
     const { PrismaClient } = await import('../generated/postgresql/index.js');
+    if (admin) {
+      const adminClient = new PrismaClient({ datasources: { db: { url: admin.raw } } });
+      await adminClient.$connect();
+      try {
+        // Revalida a segurança imediatamente antes do DROP DATABASE.
+        const safeTarget = assertSafeTestDatabase(PG_URL, { role: 'target' });
+        const safeAdmin = assertSafeTestDatabase(process.env.PG_TEST_ADMIN_URL, { role: 'admin' });
+        assertSameServer(safeTarget, safeAdmin);
+        const dbIdent = quotePgIdent(safeTarget.database);
+        await adminClient.$executeRawUnsafe(`DROP DATABASE IF EXISTS ${dbIdent} WITH (FORCE)`);
+        if (safeTarget.username) {
+          await adminClient.$executeRawUnsafe(`CREATE DATABASE ${dbIdent} OWNER ${quotePgIdent(safeTarget.username)}`);
+        } else {
+          await adminClient.$executeRawUnsafe(`CREATE DATABASE ${dbIdent}`);
+        }
+      } finally {
+        await adminClient.$disconnect();
+      }
+    }
+    runPrisma(['migrate', 'deploy', '--schema', 'prisma/postgresql/schema.prisma']);
     prisma = new PrismaClient({ datasources: { db: { url: PG_URL } } });
     await prisma.$connect();
   });
@@ -38,7 +64,24 @@ if (RUN) {
     if (prisma) {
       try { await prisma.$disconnect(); } catch {}
     }
-    try { psqlExec(`DROP DATABASE IF EXISTS ${PG_DB};`); } catch {}
+    if (admin) {
+      try {
+        const safeTarget = assertSafeTestDatabase(PG_URL, { role: 'target' });
+        const safeAdmin = assertSafeTestDatabase(process.env.PG_TEST_ADMIN_URL, { role: 'admin' });
+        assertSameServer(safeTarget, safeAdmin);
+        const dbIdent = quotePgIdent(safeTarget.database);
+        const { PrismaClient } = await import('../generated/postgresql/index.js');
+        const adminClient = new PrismaClient({ datasources: { db: { url: safeAdmin.raw } } });
+        await adminClient.$connect();
+        try {
+          await adminClient.$executeRawUnsafe(`DROP DATABASE IF EXISTS ${dbIdent} WITH (FORCE)`);
+        } finally {
+          await adminClient.$disconnect();
+        }
+      } catch (e) {
+        console.error(`Cleanup PostgreSQL não executado: ${e.message}`);
+      }
+    }
   });
 }
 
@@ -462,7 +505,7 @@ test('PG multi-instância (processos): dois workers independentes processando me
         cwd: BACKEND,
         env: {
           ...process.env,
-          PG_URL,
+          DATABASE_URL: PG_URL,
           REQUEST_ID: created.id,
           ACTOR_ID: owner.id,
           DELETION_HMAC_KEY: 'a'.repeat(40),
