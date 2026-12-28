@@ -34,6 +34,7 @@ Fluxo RAG: documentos e links (com proteção SSRF) passam pelo Privacy Guard, s
 | `DELETION_ENCRYPTION_KEY_<VERSION>` | opcional | keyring para rotação de criptografia |
 | `SESSION_TTL_HOURS` / `SESSION_IDLE_MINUTES` | `8` / `60` | sessão |
 | `LINK_MAX_PAGES` / `LINK_MAX_CHARS` / `LINK_PAGE_CHARS` | `18` / `150000` / `12000` | leitura de links |
+| `TRIBUTAI_DB_CLIENT` | `sqlite` (padrão e produção) | `postgresql` apenas em homologação/testes fora de `NODE_ENV=production`; usa o cliente gerado em `generated/postgresql` |
 | `TRIBUTAI_PG_TEST` | `1` apenas em testes PostgreSQL | habilita a suíte PostgreSQL |
 | `PG_TEST_ALLOWED_HOSTS` | obrigatória em testes PostgreSQL | lista explícita, separada por vírgula, de hosts/IPs autorizados a operações destrutivas de teste (ex.: `127.0.0.1,localhost`); sem curinga |
 | `PG_TEST_ADMIN_URL` | obrigatória para criar/dropar banco de teste | conexão de manutenção ao banco `postgres` (mesmo servidor de `DATABASE_URL`) |
@@ -53,7 +54,9 @@ Valores inteiros malformados de LLM caem no padrão com aviso de log e nunca sã
   2. `TRIBUTAI_PG_TEST=1 PG_TEST_ALLOWED_HOSTS=127.0.0.1,localhost DATABASE_URL=... PG_TEST_ADMIN_URL=... node scripts/pg-create-test-db.mjs` (cria o banco de teste)
   3. `DATABASE_URL=... npx prisma migrate deploy --schema prisma/postgresql/schema.prisma`
   4. `TRIBUTAI_PG_TEST=1 PG_TEST_ALLOWED_HOSTS=127.0.0.1,localhost DATABASE_URL=... PG_TEST_ADMIN_URL=... node scripts/run-pg-tests.mjs` (falha se algum teste PostgreSQL for ignorado)
-- PostgreSQL em produção/VPS ainda não foi validado; testes HTTP de ponta a ponta contra PostgreSQL não foram executados.
+  5. `TRIBUTAI_PG_TEST=1 NODE_ENV=test PG_TEST_ALLOWED_HOSTS=127.0.0.1,localhost DATABASE_URL=... PG_TEST_ADMIN_URL=... node scripts/run-pg-http-tests.mjs` (homologação HTTP com duas instâncias reais do backend; exige `PG_TEST_ADMIN_URL`, recria o banco isolado e falha se algum teste for ignorado)
+- Homologação HTTP PostgreSQL: o backend usa `TRIBUTAI_DB_CLIENT=postgresql` somente fora de produção, com o cliente gerado em `generated/postgresql`; o padrão e a produção continuam em SQLite. A suíte `stage09.http.postgresql.test.mjs` sobe duas instâncias reais de `dist/main.js` em portas independentes sobre o mesmo banco e valida autenticação, isolamento, governança, auditoria, exclusão, tombstones, concorrência, recuperação, reinicialização, migrations, triggers e logs sem dados sensíveis. O banco isolado é recriado via `PG_TEST_ADMIN_URL` após revalidação de segurança e removido ao final.
+- PostgreSQL em produção/VPS ainda não foi validado.
 
 ## 4. Criptografia e gestão de chaves
 
@@ -87,8 +90,8 @@ Valores inteiros malformados de LLM caem no padrão com aviso de log e nunca sã
 
 ## 7. CI e testes
 
-- Workflow: `.github/workflows/ci.yml` com três jobs: backend SQLite (`npm ci`, `prisma generate`, build, `npm test`), backend PostgreSQL 17 (service container `postgres:17`, criação de banco exclusivo, `prisma migrate deploy` e `status`, 20 testes via `scripts/run-pg-tests.mjs`) e frontend (`npm ci`, build).
-- O job PostgreSQL falha se `TRIBUTAI_PG_TEST=1` não executar os testes (runner verifica `skipped=0`, `fail=0` e mínimo de 20 aprovados).
+- Workflow: `.github/workflows/ci.yml` com três jobs: backend SQLite (`npm ci`, `prisma generate`, build, `npm test`), backend PostgreSQL 17 (service container `postgres:17`, criação de banco exclusivo, `prisma migrate deploy` e `status`, 20 testes via `scripts/run-pg-tests.mjs` e homologação HTTP multi-instância via `scripts/run-pg-http-tests.mjs`) e frontend (`npm ci`, build).
+- O job PostgreSQL falha se `TRIBUTAI_PG_TEST=1` não executar os testes (os runners verificam `skipped=0`, `fail=0` e mínimo de 20 aprovados; no HTTP são 21 testes).
 - Suíte backend: `cd backend && npm test` sobre `dist/` compilado e SQLite temporário real (migrações aplicadas), com injeção determinística de falhas por Proxy/trigger.
 - Build frontend: `cd frontend && npm run build`.
 - O workflow de CI foi executado no GitHub Actions (run `51971619601`, SHA `e9217844a781d6ac9973e2d89839cad90b7a2767`) com os jobs Backend e Frontend verdes.
@@ -105,7 +108,7 @@ Valores inteiros malformados de LLM caem no padrão com aviso de log e nunca sã
 | Privacy Guard e prompt injection (estrutura do prompt) | Implementado e testado (unitário/HTTP) |
 | Rotação/fail-closed de chaves | Implementado e testado (unitário/HTTP) |
 | Banco novo e banco existente | Validação SQLite executada |
-| PostgreSQL 17 (homologação local e CI) | schema PostgreSQL independente | `TRIBUTAI_PG_TEST=1 DATABASE_URL=... node scripts/run-pg-tests.mjs` | APROVADO COM RESSALVAS | 20/20 testes; HTTP de ponta a ponta e instâncias HTTP completas não executados |
+| PostgreSQL 17 (homologação local e CI) | Schema PostgreSQL independente; 20 testes de banco/serviço e 21 testes HTTP com duas instâncias reais aprovados | APROVADO COM RESSALVAS (VPS, carga e Ollama não validados) |
 | Ollama com `qwen2.5:3b` / benchmarks | **Bloqueado** (modelo não disponível; não medido) |
 | CI em GitHub Actions | Executado com sucesso (Backend e Frontend verdes) |
 | LGPD / decisões J-01 a J-11 | **Pendente de decisão jurídica/empresarial**; conformidade não declarada |
