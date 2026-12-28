@@ -30,7 +30,8 @@ if (result.error) {
 
 const text = `${result.stdout || ''}\n${result.stderr || ''}`;
 const pick = (label) => {
-  const m = text.match(new RegExp(`ℹ ${label} (\\d+)`));
+  // O reporter "spec" usa "ℹ pass N"; em CI o Node pode usar TAP ("# pass N").
+  const m = text.match(new RegExp(`(?:ℹ|#)\\s*${label}\\s+(\\d+)`));
   return m ? Number(m[1]) : null;
 };
 const pass = pick('pass');
