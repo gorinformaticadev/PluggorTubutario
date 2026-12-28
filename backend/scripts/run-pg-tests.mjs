@@ -12,6 +12,10 @@ if (!process.env.DATABASE_URL) {
   console.error('ERRO: DATABASE_URL é obrigatória para executar a suíte PostgreSQL.');
   process.exit(1);
 }
+if (!process.env.PG_TEST_ALLOWED_HOSTS || !process.env.PG_TEST_ALLOWED_HOSTS.trim()) {
+  console.error('ERRO: PG_TEST_ALLOWED_HOSTS é obrigatória para autorizar o servidor de testes PostgreSQL.');
+  process.exit(1);
+}
 
 const result = spawnSync(process.execPath, ['--test', 'tests/stage09.postgresql.test.mjs'], {
   cwd: BACKEND,

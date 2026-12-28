@@ -64,6 +64,7 @@ jobs:
       - name: Criar banco exclusivo de testes PostgreSQL
         env:
           TRIBUTAI_PG_TEST: "1"
+          PG_TEST_ALLOWED_HOSTS: "127.0.0.1,localhost"
           DATABASE_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/tributai_pg_test
           PG_TEST_ADMIN_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/postgres
         run: node scripts/pg-create-test-db.mjs
@@ -78,6 +79,7 @@ jobs:
       - name: Executar 20 testes PostgreSQL (falhar se ignorados)
         env:
           TRIBUTAI_PG_TEST: "1"
+          PG_TEST_ALLOWED_HOSTS: "127.0.0.1,localhost"
           DATABASE_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/tributai_pg_test
           PG_TEST_ADMIN_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/postgres
         run: node scripts/run-pg-tests.mjs

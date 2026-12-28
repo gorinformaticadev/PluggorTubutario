@@ -35,6 +35,7 @@ Fluxo RAG: documentos e links (com proteção SSRF) passam pelo Privacy Guard, s
 | `SESSION_TTL_HOURS` / `SESSION_IDLE_MINUTES` | `8` / `60` | sessão |
 | `LINK_MAX_PAGES` / `LINK_MAX_CHARS` / `LINK_PAGE_CHARS` | `18` / `150000` / `12000` | leitura de links |
 | `TRIBUTAI_PG_TEST` | `1` apenas em testes PostgreSQL | habilita a suíte PostgreSQL |
+| `PG_TEST_ALLOWED_HOSTS` | obrigatória em testes PostgreSQL | lista explícita, separada por vírgula, de hosts/IPs autorizados a operações destrutivas de teste (ex.: `127.0.0.1,localhost`); sem curinga |
 | `PG_TEST_ADMIN_URL` | obrigatória para criar/dropar banco de teste | conexão de manutenção ao banco `postgres` (mesmo servidor de `DATABASE_URL`) |
 | `DATABASE_URL` | obrigatória | conexão Prisma; em testes PostgreSQL aponta para banco com marcador explícito de teste |
 
@@ -46,12 +47,12 @@ Valores inteiros malformados de LLM caem no padrão com aviso de log e nunca sã
 - Aplicar: `cd backend && npx prisma migrate deploy`.
 - Triggers SQLite tornam `AuditEvent` append-only e garantem consistência de `MemoryVersion`/`MemorySource`.
 - O schema de produção permanece SQLite (`provider = "sqlite"`). A homologação PostgreSQL local foi executada com configuração independente (`backend/prisma/postgresql/`): 2 migrações aplicadas em banco vazio, triggers equivalentes em PL/pgSQL, 20 testes PostgreSQL aprovados (schema, constraints, transações, concorrência, idempotência, multi-instância simulada, isolamento, privacidade, recuperação).
-- A suíte PostgreSQL não usa caminhos, portas, credenciais ou nomes de banco fixos: usa `TRIBUTAI_PG_TEST`, `DATABASE_URL` e `PG_TEST_ADMIN_URL`. Antes de qualquer `DROP DATABASE`, a configuração é revalidada: o banco de destino precisa de marcador explícito de teste (ex.: `tributai_pg_test`), nomes de produção são recusados, `NODE_ENV=production` é recusado e o banco de manutenção precisa estar no mesmo host/porta. Sem `PG_TEST_ADMIN_URL`, nenhuma limpeza é executada.
+- A suíte PostgreSQL não usa caminhos, portas, credenciais ou nomes de banco fixos: usa `TRIBUTAI_PG_TEST`, `DATABASE_URL`, `PG_TEST_ADMIN_URL` e `PG_TEST_ALLOWED_HOSTS`. Antes de qualquer `DROP DATABASE`, a configuração é revalidada: o banco de destino precisa de marcador explícito de teste (ex.: `tributai_pg_test`), nomes de produção são recusados, `NODE_ENV=production` é recusado, o banco de manutenção precisa estar no mesmo host/porta e **os hosts de `DATABASE_URL` e `PG_TEST_ADMIN_URL` precisam constar explicitamente de `PG_TEST_ALLOWED_HOSTS`**. O sufixo `_test` não autoriza nenhum servidor por si só. Hostnames com rótulo de produção (`prod`, `production`, `producao`, `prd`, `live`) são recusados mesmo que estejam na lista; curingas e portas na lista são inválidos. Sem `PG_TEST_ALLOWED_HOSTS` ou sem `PG_TEST_ADMIN_URL`, nenhuma operação destrutiva é executada.
 - Comandos PostgreSQL (funcionam em Windows, Linux e Docker local):
   1. `cd backend && npx prisma generate --schema prisma/postgresql/schema.prisma`
-  2. `TRIBUTAI_PG_TEST=1 DATABASE_URL=... PG_TEST_ADMIN_URL=... node scripts/pg-create-test-db.mjs` (cria o banco de teste)
+  2. `TRIBUTAI_PG_TEST=1 PG_TEST_ALLOWED_HOSTS=127.0.0.1,localhost DATABASE_URL=... PG_TEST_ADMIN_URL=... node scripts/pg-create-test-db.mjs` (cria o banco de teste)
   3. `DATABASE_URL=... npx prisma migrate deploy --schema prisma/postgresql/schema.prisma`
-  4. `TRIBUTAI_PG_TEST=1 DATABASE_URL=... PG_TEST_ADMIN_URL=... node scripts/run-pg-tests.mjs` (falha se algum teste PostgreSQL for ignorado)
+  4. `TRIBUTAI_PG_TEST=1 PG_TEST_ALLOWED_HOSTS=127.0.0.1,localhost DATABASE_URL=... PG_TEST_ADMIN_URL=... node scripts/run-pg-tests.mjs` (falha se algum teste PostgreSQL for ignorado)
 - PostgreSQL em produção/VPS ainda não foi validado; testes HTTP de ponta a ponta contra PostgreSQL não foram executados.
 
 ## 4. Criptografia e gestão de chaves

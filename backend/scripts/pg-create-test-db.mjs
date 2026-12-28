@@ -8,6 +8,7 @@ import {
 } from './pg-test-utils.mjs';
 
 const BACKEND = path.resolve('.');
+// Toda a validação ocorre antes de conectar ao servidor de manutenção.
 const target = assertSafeTestDatabase(process.env.DATABASE_URL, { role: 'target' });
 const admin = assertSafeTestDatabase(process.env.PG_TEST_ADMIN_URL, { role: 'admin' });
 assertSameServer(target, admin);

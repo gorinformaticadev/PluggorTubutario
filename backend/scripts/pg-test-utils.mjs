@@ -3,6 +3,13 @@ const PROD_MARKER = /(prod|production|producao|prd)/i;
 const ADMIN_DB = /^(postgres|template1)$/i;
 const ADMIN_MARKER = /(^|[._-])(admin|maintenance)([._-]|$)/i;
 const ALLOWED_SYS_DBS = new Set(['postgres', 'template0', 'template1']);
+// Rótulos de hostname que indicam produção. Um host com estes rótulos é
+// recusado mesmo que apareça em PG_TEST_ALLOWED_HOSTS.
+const PROD_HOST_LABEL = /^(prod|production|producao|prd|live)$/i;
+
+export function normalizeHost(host) {
+  return String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+}
 
 export function parsePgUrl(raw, label = 'DATABASE_URL') {
   if (!raw || typeof raw !== 'string') {
@@ -31,10 +38,51 @@ export function parsePgUrl(raw, label = 'DATABASE_URL') {
     raw,
     url,
     database,
-    host: url.hostname.toLowerCase(),
+    host: normalizeHost(url.hostname),
     port: url.port || '5432',
     username: decodeURIComponent(url.username || ''),
   };
+}
+
+export function parseAllowedHosts(raw = process.env.PG_TEST_ALLOWED_HOSTS) {
+  if (!raw || typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(
+      'Recusado: PG_TEST_ALLOWED_HOSTS é obrigatória para autorizar operações destrutivas PostgreSQL. ' +
+        'Informe a lista explícita de hosts de teste, ex.: "127.0.0.1,localhost".',
+    );
+  }
+  const hosts = raw
+    .split(',')
+    .map((h) => normalizeHost(h))
+    .filter(Boolean);
+  // Aceita apenas hostnames/IPs simples; não aceita curinga "*" nem portas.
+  for (const host of hosts) {
+    if (host === '*' || host.includes('*') || host.includes(':') || /[/\s]/.test(host)) {
+      throw new Error(
+        `Recusado: entrada inválida em PG_TEST_ALLOWED_HOSTS: "${host}". Use hostnames ou IPs exatos, sem curinga.`,
+      );
+    }
+  }
+  if (hosts.length === 0) {
+    throw new Error('Recusado: PG_TEST_ALLOWED_HOSTS não contém nenhum host autorizado.');
+  }
+  return hosts;
+}
+
+export function assertAuthorizedHost(info, { allowedHosts = parseAllowedHosts(), label = 'DATABASE_URL' } = {}) {
+  const host = normalizeHost(info.host);
+  const isProductionLabel = host.split('.').some((part) => PROD_HOST_LABEL.test(part));
+  if (isProductionLabel) {
+    throw new Error(
+      `Recusado: o host "${host}" de ${label} parece ser um servidor de produção e nunca é autorizado.`,
+    );
+  }
+  if (!allowedHosts.includes(host)) {
+    throw new Error(
+      `Recusado: o host "${host}" de ${label} não está em PG_TEST_ALLOWED_HOSTS (${allowedHosts.join(', ')}).`,
+    );
+  }
+  return host;
 }
 
 export function assertSafeTestDatabase(raw, { role = 'target', label } = {}) {
@@ -46,6 +94,9 @@ export function assertSafeTestDatabase(raw, { role = 'target', label } = {}) {
   }
   const sourceLabel = label || (role === 'admin' ? 'PG_TEST_ADMIN_URL' : 'DATABASE_URL');
   const info = parsePgUrl(raw, sourceLabel);
+  // O sufixo _test não basta: o servidor precisa constar da lista explícita.
+  const allowedHosts = parseAllowedHosts();
+  assertAuthorizedHost(info, { allowedHosts, label: sourceLabel });
   const dbLower = info.database.toLowerCase();
   if (PROD_MARKER.test(info.database) || /prod|production|producao|prd/i.test(info.database)) {
     throw new Error(`Recusado: "${info.database}" parece ser banco de produção.`);
@@ -78,9 +129,11 @@ export function quotePgIdent(name) {
 }
 
 export function assertSameServer(target, admin) {
-  if (target.host !== admin.host || target.port !== admin.port) {
+  const targetHost = normalizeHost(target.host);
+  const adminHost = normalizeHost(admin.host);
+  if (targetHost !== adminHost || target.port !== admin.port) {
     throw new Error(
-      `Recusado: DATABASE_URL (${target.host}:${target.port}) e PG_TEST_ADMIN_URL (${admin.host}:${admin.port}) devem apontar para o mesmo servidor PostgreSQL.`,
+      `Recusado: DATABASE_URL (${targetHost}:${target.port}) e PG_TEST_ADMIN_URL (${adminHost}:${admin.port}) devem apontar para o mesmo servidor PostgreSQL.`,
     );
   }
   if (target.database === admin.database) {
