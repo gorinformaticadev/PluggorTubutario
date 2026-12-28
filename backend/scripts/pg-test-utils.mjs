@@ -3,9 +3,11 @@ const PROD_MARKER = /(prod|production|producao|prd)/i;
 const ADMIN_DB = /^(postgres|template1)$/i;
 const ADMIN_MARKER = /(^|[._-])(admin|maintenance)([._-]|$)/i;
 const ALLOWED_SYS_DBS = new Set(['postgres', 'template0', 'template1']);
-// Rótulos de hostname que indicam produção. Um host com estes rótulos é
-// recusado mesmo que apareça em PG_TEST_ALLOWED_HOSTS.
-const PROD_HOST_LABEL = /^(prod|production|producao|prd|live)$/i;
+// Termos que indicam produção quando aparecem como segmento isolado do
+// hostname, separados por ponto, hífen ou underscore (ex.: db-prod,
+// postgres-production, pg_producao, live). Prefixos como "product" ou
+// "liverpool" não são tratados como produção.
+const PROD_HOST_MARKER = /(^|[._-])(prod|production|producao|prd|live)([._-]|$)/i;
 
 export function normalizeHost(host) {
   return String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
@@ -71,8 +73,7 @@ export function parseAllowedHosts(raw = process.env.PG_TEST_ALLOWED_HOSTS) {
 
 export function assertAuthorizedHost(info, { allowedHosts = parseAllowedHosts(), label = 'DATABASE_URL' } = {}) {
   const host = normalizeHost(info.host);
-  const isProductionLabel = host.split('.').some((part) => PROD_HOST_LABEL.test(part));
-  if (isProductionLabel) {
+  if (PROD_HOST_MARKER.test(host)) {
     throw new Error(
       `Recusado: o host "${host}" de ${label} parece ser um servidor de produção e nunca é autorizado.`,
     );

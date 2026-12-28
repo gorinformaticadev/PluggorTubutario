@@ -61,6 +61,50 @@ test('segurança PG: host de produção é recusado mesmo se listado em PG_TEST_
   });
 });
 
+test('segurança PG: hostnames de produção com separadores são recusados mesmo listados', () => {
+  const prodHosts = [
+    'db-prod.exemplo.com',
+    'prod-db.exemplo.com',
+    'postgres-production.exemplo.com',
+    'pg-producao.exemplo.com',
+    'db_prd.exemplo.com',
+    'live.exemplo.com',
+    'live',
+    'db-live.exemplo.com',
+  ];
+  for (const host of prodHosts) {
+    withEnv({ PG_TEST_ALLOWED_HOSTS: `127.0.0.1,${host}` }, () => {
+      assert.throws(
+        () => assertSafeTestDatabase(`postgresql://u:p@${host}:5432/tributai_pg_test`, { role: 'target' }),
+        /produção/,
+        `DATABASE_URL deveria recusar ${host}`,
+      );
+      assert.throws(
+        () => assertSafeTestDatabase(`postgresql://u:p@${host}:5432/postgres`, { role: 'admin' }),
+        /produção/,
+        `PG_TEST_ADMIN_URL deveria recusar ${host}`,
+      );
+    });
+  }
+});
+
+test('segurança PG: hostname normal e hostname com product sem marcador isolado são aceitos', () => {
+  const safeHosts = [
+    'db-test.exemplo.com',
+    'product-db.exemplo.com',
+    'db-product.exemplo.com',
+    'liverpool.exemplo.com',
+  ];
+  for (const host of safeHosts) {
+    withEnv({ PG_TEST_ALLOWED_HOSTS: `127.0.0.1,${host}` }, () => {
+      const info = assertSafeTestDatabase(`postgresql://u:p@${host}:5432/tributai_pg_test`, { role: 'target' });
+      assert.equal(info.host, host);
+      const admin = assertSafeTestDatabase(`postgresql://u:p@${host}:5432/postgres`, { role: 'admin' });
+      assert.equal(admin.host, host);
+    });
+  }
+});
+
 test('segurança PG: banco de teste em servidor não autorizado é recusado', () => {
   withEnv({ PG_TEST_ALLOWED_HOSTS: 'localhost' }, () => {
     assert.throws(
