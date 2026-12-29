@@ -49,7 +49,9 @@ OLLAMA_URL="http://$OLLAMA_HOST"
 # Em WSL2 mirrored o acesso externo e publicado pelo Windows (portproxy -> 127.0.0.1:8080),
 # entao o Nginx local usa a porta 8080 para nao conflitar com o portproxy na porta 80.
 NGINX_PORT="${TRIBUTAI_NGINX_PORT:-80}"
-if [ "$WSL_MIRRORED" = "1" ] && [ -z "${TRIBUTAI_NGINX_PORT:-}" ]; then NGINX_PORT="8080"; fi
+NGINX_PORT_EXPLICIT=0
+if [ -n "${TRIBUTAI_NGINX_PORT:-}" ]; then NGINX_PORT_EXPLICIT=1; fi
+if [ "$WSL_MIRRORED" = "1" ] && [ -z "${TRIBUTAI_NGINX_PORT:-}" ]; then NGINX_PORT="8080"; NGINX_PORT_EXPLICIT=1; fi
 NGINX_URL="http://127.0.0.1:$NGINX_PORT"
 # Alvo usado nos testes do Nginx (muda para HTTPS com --resolve quando o Certbot esta ativo).
 NGINX_TEST_URL="$NGINX_URL"
@@ -222,6 +224,10 @@ parse_args() {
       --admin-phone)
         [ $# -ge 2 ] || die "--admin-phone requer um valor."
         ADMIN_PHONE="$2"; shift 2
+        ;;
+      --nginx-port)
+        [ $# -ge 2 ] || die "--nginx-port requer um valor."
+        NGINX_PORT="$2"; NGINX_PORT_EXPLICIT=1; shift 2
         ;;
       --version) echo "TributAI install.sh versão $VERSION"; exit 0 ;;
       --help|-h) usage; exit 0 ;;
@@ -693,8 +699,47 @@ ensure_ollama() {
     nologin="$(command -v nologin || true)"
     [ -n "$nologin" ] || nologin="/usr/sbin/nologin"
     useradd --system --user-group --home-dir /usr/share/ollama --shell "$nologin" ollama || true
+    mkdir -p /usr/share/ollama
+    chown -R ollama:ollama /usr/share/ollama 2>/dev/null || true
   fi
 
+  if ! systemctl cat ollama.service >/dev/null 2>&1; then
+    # Coexistência: Ollama pode estar instalado (binário) sem serviço systemd.
+    # Cria o serviço systemd mínimo para o binário existente.
+    log "Serviço systemd do Ollama ausente; criando unit para o binário existente..."
+    local ollama_bin
+    ollama_bin="$(command -v ollama)"
+    if ! id -u ollama >/dev/null 2>&1; then
+      local nologin
+      nologin="$(command -v nologin || true)"
+      [ -n "$nologin" ] || nologin="/usr/sbin/nologin"
+      useradd --system --user-group --home-dir /usr/share/ollama --shell "$nologin" ollama || true
+    mkdir -p /usr/share/ollama
+    chown -R ollama:ollama /usr/share/ollama 2>/dev/null || true
+    fi
+    mkdir -p /usr/share/ollama "$MODELS_DIR/ollama"
+    chown -R ollama:ollama /usr/share/ollama "$MODELS_DIR/ollama" 2>/dev/null || true
+    mkdir -p /etc/systemd/system/ollama.service.d
+    chown -R ollama:ollama "$MODELS_DIR/ollama" 2>/dev/null || true
+    cat > /etc/systemd/system/ollama.service <<EOF
+[Unit]
+Description=Ollama Service
+After=network-online.target
+
+[Service]
+ExecStart=$ollama_bin serve
+User=ollama
+Group=ollama
+Restart=always
+RestartSec=3
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="HOME=/usr/share/ollama"
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+  fi
   systemctl cat ollama.service >/dev/null 2>&1 || die "Serviço systemd do Ollama não encontrado após instalação."
 
   mkdir -p /etc/systemd/system/ollama.service.d "$MODELS_DIR/ollama"
@@ -702,10 +747,15 @@ ensure_ollama() {
 [Service]
 Environment="OLLAMA_MODELS=$MODELS_DIR/ollama"
 Environment="OLLAMA_HOST=$OLLAMA_HOST"
+Environment="OLLAMA_KEEP_ALIVE=24h"
+Environment="HOME=/usr/share/ollama"
 EOF
   chown -R ollama:ollama "$MODELS_DIR/ollama"
   chmod 750 "$MODELS_DIR/ollama"
 
+  # Garante o diretório home do usuário ollama (coexistência com instalações prévias).
+  mkdir -p /usr/share/ollama
+  chown -R ollama:ollama /usr/share/ollama 2>/dev/null || true
   systemctl daemon-reload
   systemctl enable ollama >/dev/null 2>&1 || true
   systemctl restart ollama
@@ -741,8 +791,10 @@ ensure_model() {
 ensure_config() {
   local be="$CONFIG_DIR/backend.env" fe="$CONFIG_DIR/frontend.env"
   if [ ! -f "$be" ]; then
-    local jwt
+    local jwt deletion_hmac_key deletion_encryption_key
     jwt="$(openssl rand -hex 32)"
+    deletion_hmac_key="$(openssl rand -hex 32)"
+    deletion_encryption_key="$(openssl rand -hex 32)"
     cat > "$be" <<EOF
 NODE_ENV=production
 HOST=127.0.0.1
@@ -751,6 +803,8 @@ DATABASE_URL="$DB_URL"
 OLLAMA_URL=$OLLAMA_URL
 OLLAMA_MODEL=$MODEL
 JWT_SECRET=$jwt
+DELETION_HMAC_KEY=$deletion_hmac_key
+DELETION_ENCRYPTION_KEY=$deletion_encryption_key
 TRIBUTAI_VERSION=$VERSION
 TZ=America/Sao_Paulo
 EOF
@@ -759,6 +813,13 @@ EOF
     set_env_var "$be" TRIBUTAI_VERSION "$VERSION"
     set_env_var "$be" OLLAMA_URL "$OLLAMA_URL"
     if [ "$MODEL_EXPLICIT" = "1" ]; then set_env_var "$be" OLLAMA_MODEL "$MODEL"; fi
+    # Garante chaves de deleção em instalações prévias (mínimo 32 caracteres).
+    if ! grep -q '^DELETION_HMAC_KEY=' "$be"; then
+      set_env_var "$be" DELETION_HMAC_KEY "$(openssl rand -hex 32)"
+    fi
+    if ! grep -q '^DELETION_ENCRYPTION_KEY=' "$be"; then
+      set_env_var "$be" DELETION_ENCRYPTION_KEY "$(openssl rand -hex 32)"
+    fi
   fi
   if [ ! -f "$fe" ]; then
     cat > "$fe" <<EOF
@@ -962,24 +1023,29 @@ configure_nginx() {
   local avail="/etc/nginx/sites-available/tributai.conf"
   local enabled="/etc/nginx/sites-enabled/tributai.conf"
 
+  # Coexistência com outros sistemas: só desativa o site padrão do Debian se ele for
+  # realmente o padrão e não houver outros sites habilitados além do próprio TributAI.
+  local other_sites
+  other_sites="$(find /etc/nginx/sites-enabled -maxdepth 1 -type l ! -name 'tributai.conf' -print 2>/dev/null | wc -l)"
   if [ -L /etc/nginx/sites-enabled/default ] && [ -f /etc/nginx/sites-available/default ] && grep -qE 'root[[:space:]]+/var/www/html|index\.nginx-debian|Welcome to nginx' /etc/nginx/sites-available/default 2>/dev/null; then
-    rm -f /etc/nginx/sites-enabled/default
-    DISABLED_DEFAULT_SITE="true"
-    log "Site padrão do Nginx desativado (symlink preservado em sites-available/default)."
+    if [ "$other_sites" -eq 0 ]; then
+      rm -f /etc/nginx/sites-enabled/default
+      DISABLED_DEFAULT_SITE="true"
+      log "Site padrão do Nginx desativado (symlink preservado em sites-available/default)."
+    else
+      log "Site padrão do Nginx mantido: outros sistemas estão habilitados no Nginx."
+    fi
   fi
 
   local default_flag="" other_defaults
   other_defaults="$(grep -Rls "default_server" /etc/nginx/sites-enabled /etc/nginx/conf.d 2>/dev/null | grep -v "tributai.conf" || true)"
-  if [ -z "$other_defaults" ]; then
+  # Não assume default_server se houver outros sites habilitados (coexistência).
+  if [ -z "$other_defaults" ] && [ "$other_sites" -eq 0 ]; then
     default_flag=" default_server"
   fi
 
   local server_name="${DOMAIN:-_}"
-  local listen_directive="listen 80"
-  if [ "$WSL_MIRRORED" = "1" ]; then
-    # WSL2 mirrored: o acesso externo e publicado pelo Windows (portproxy 10.0.0.188:80 -> 127.0.0.1:$NGINX_PORT).
-    listen_directive="listen $NGINX_PORT"
-  fi
+  local listen_directive="listen $NGINX_PORT"
   sed -e "s|@@SERVER_NAME@@|$server_name|g" \
       -e "s|@@LISTEN_DIRECTIVE@@|$listen_directive|g" \
       -e "s|@@DEFAULT_SERVER_FLAG@@|$default_flag|g" \
@@ -1370,6 +1436,29 @@ print_summary() {
 # -----------------------------------------------------------------------------
 do_install_flow() {
   local flow_mode="$1" restore_manifest="" restore_stage="" rm
+
+  # Coexistência: se a porta 80 já estiver em uso por outros sistemas e o usuário
+  # não escolheu uma porta explicitamente, usa 8080 para não conflitar.
+  # Coexistência Ollama: se a porta padrão estiver em uso por outro processo, usa 11435.
+  if [ -z "${TRIBUTAI_OLLAMA_PORT:-}" ] && [ "$OLLAMA_PORT" = "11434" ]; then
+    if ss -ltn 2>/dev/null | grep -qE ':11434[[:space:]]' && ! pgrep -x ollama >/dev/null 2>&1; then
+      OLLAMA_PORT="11435"
+      export OLLAMA_HOST="127.0.0.1:$OLLAMA_PORT"
+      OLLAMA_URL="http://$OLLAMA_HOST"
+      log "Porta 11434 em uso por outro processo; Ollama usará a porta 11435."
+    fi
+  fi
+
+  if [ "$NGINX_PORT_EXPLICIT" = "0" ] && [ "$NGINX_PORT" = "80" ]; then
+    if ss -ltn 2>/dev/null | grep -qE ':80[[:space:]]' ; then
+      local others
+      others="$(find /etc/nginx/sites-enabled -maxdepth 1 -type l ! -name 'tributai.conf' 2>/dev/null | wc -l)"
+      if [ "$others" -gt 0 ]; then
+        NGINX_PORT="8080"
+        log "Porta 80 em uso por outro sistema; TributAI usará a porta 8080."
+      fi
+    fi
+  fi
   local active_model
 
   validate_environment
