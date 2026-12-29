@@ -1138,7 +1138,7 @@ setup_https() {
     fi
   fi
   # Certificado já emitido: reaplica no Nginx regerado sem pedir novo certificado.
-  if [ -f "$cert" ] && certbot install --nginx -d "$DOMAIN" --redirect --non-interactive >> "$LOG_FILE" 2>&1; then
+  if [ -f "$cert" ] && certbot install --nginx --cert-name "$DOMAIN" --redirect --non-interactive >> "$LOG_FILE" 2>&1; then
     ok "HTTPS reaplicado para $DOMAIN (certificado existente)."
     return 0
   fi
