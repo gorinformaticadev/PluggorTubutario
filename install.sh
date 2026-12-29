@@ -1491,7 +1491,13 @@ do_install_flow() {
   fi
 
   if [ "$NGINX_PORT_EXPLICIT" = "0" ] && [ "$NGINX_PORT" = "80" ]; then
-    if ss -ltn 2>/dev/null | grep -qE ':80[[:space:]]' ; then
+    # Coexistência no mesmo Nginx: outros sites na porta 80 não são conflito, pois
+    # cada um usa o seu server_name. Só troca de porta se a 80 estiver ocupada por
+    # um processo que não seja o próprio Nginx.
+    local port80_owner port80_is_nginx=0
+    port80_owner="$(ss -ltnp 2>/dev/null | grep -E ':80[[:space:]]' || true)"
+    if printf '%s' "$port80_owner" | grep -qi 'nginx'; then port80_is_nginx=1; fi
+    if [ -n "$port80_owner" ] && [ "$port80_is_nginx" = "0" ] && ! pgrep -x nginx >/dev/null 2>&1; then
       local others
       others="$(find /etc/nginx/sites-enabled -maxdepth 1 -type l ! -name 'tributai.conf' 2>/dev/null | wc -l)"
       if [ "$others" -gt 0 ]; then
