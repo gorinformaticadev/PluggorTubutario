@@ -20,6 +20,21 @@ type KnowledgeItem = {
   updatedAt: string;
 };
 
+type ProposalItem = {
+  id: string;
+  orgId: string | null;
+  proposedByUserId: string;
+  origin: string;
+  title: string;
+  content: string;
+  question: string | null;
+  sources: Array<{ title: string; url?: string | null; kind?: string }>;
+  status: string;
+  documentId: string | null;
+  reviewNote: string | null;
+  createdAt: string;
+};
+
 const STATUS_LABEL: Record<string, string> = {
   draft: 'Rascunho',
   pending_review: 'Aguardando revisão',
@@ -61,6 +76,17 @@ export default function GovernanceManager({
   const [success, setSuccess] = useState('');
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
+  const [proposals, setProposals] = useState<ProposalItem[]>([]);
+  const [proposalBusy, setProposalBusy] = useState('');
+
+  const loadProposals = useCallback(async () => {
+    try {
+      const data = await apiFetch<ProposalItem[]>('/api/proposals');
+      setProposals(Array.isArray(data) ? data : []);
+    } catch {
+      // a listagem de propostas e auxiliar; nao bloqueia a tela
+    }
+  }, []);
 
   const loadOrgs = useCallback(async () => {
     try {
@@ -102,6 +128,10 @@ export default function GovernanceManager({
   useEffect(() => {
     void loadList();
   }, [loadList]);
+
+  useEffect(() => {
+    void loadProposals();
+  }, [loadProposals]);
 
   const orgName = useCallback(
     (orgId: string | null) => {
@@ -218,6 +248,42 @@ export default function GovernanceManager({
     );
   }
 
+  async function reviewProposal(item: ProposalItem, action: 'approve' | 'reject') {
+    if (action === 'approve') {
+      if (!window.confirm(`Aprovar a proposta "${item.title}"? Ela será adicionada à base de conhecimento.`)) return;
+      setProposalBusy(item.id);
+      setError('');
+      setSuccess('');
+      try {
+        await apiFetch(`/api/proposals/${item.id}/approve`, { method: 'POST', body: JSON.stringify({}) });
+        setSuccess('Proposta aprovada e adicionada à base de conhecimento.');
+        await Promise.all([loadProposals(), loadList()]);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Falha ao aprovar proposta.');
+      } finally {
+        setProposalBusy('');
+      }
+      return;
+    }
+    const reason = window.prompt('Motivo da rejeição (opcional):', '');
+    if (reason === null) return;
+    setProposalBusy(item.id);
+    setError('');
+    setSuccess('');
+    try {
+      await apiFetch(`/api/proposals/${item.id}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason.trim() || undefined }),
+      });
+      setSuccess('Proposta rejeitada.');
+      await loadProposals();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao rejeitar proposta.');
+    } finally {
+      setProposalBusy('');
+    }
+  }
+
   return (
     <div className="stack">
       {error ? (
@@ -280,6 +346,70 @@ export default function GovernanceManager({
             </button>
           </div>
         </form>
+      </section>
+
+      <section className="panel">
+        <div className="section-head">
+          <div>
+            <h2>Propostas de conhecimento</h2>
+            <p className="hint">
+              Sugestões geradas pelo chat (pesquisa web ou resposta geral). A aprovação adiciona o
+              conteúdo à base de conhecimento.
+            </p>
+          </div>
+          <button className="btn btn-small" type="button" onClick={() => void loadProposals()}>
+            Atualizar
+          </button>
+        </div>
+        {proposals.length === 0 ? (
+          <p className="hint">Nenhuma proposta registrada.</p>
+        ) : (
+          <ul className="list">
+            {proposals.map((item) => {
+              const isAuthor = item.proposedByUserId === currentUserId;
+              const canReview = manageRole(item.orgId) && !isAuthor;
+              const busy = proposalBusy === item.id;
+              return (
+                <li key={item.id} className="item" style={{ display: 'block' }}>
+                  <div className="section-head">
+                    <div>
+                      <strong>{item.title}</strong>{' '}
+                      <span className={badgeClass(item.status === 'pending_review' ? 'pending_review' : item.status)}>
+                        {item.status === 'pending_review' ? 'Aguardando revisão' : item.status === 'approved' ? 'Aprovada' : item.status === 'rejected' ? 'Rejeitada' : item.status}
+                      </span>{' '}
+                      <span className="badge badge-off">{item.origin === 'web' ? 'Web' : item.origin === 'general' ? 'Geral' : 'Manual'}</span>
+                    </div>
+                    <span className="hint">{orgName(item.orgId)} · {formatDate(item.createdAt)}</span>
+                  </div>
+                  {item.question ? <p className="hint">Pergunta: {item.question}</p> : null}
+                  <p style={{ whiteSpace: 'pre-wrap' }}>{item.content}</p>
+                  {item.sources && item.sources.length > 0 ? (
+                    <p className="hint">
+                      Fontes:{' '}
+                      {item.sources.map((s, i) => (
+                        <span key={i}>
+                          {s.url ? <a href={s.url} target="_blank" rel="noopener noreferrer">{s.title}</a> : s.title}
+                          {i < item.sources.length - 1 ? ' · ' : ''}
+                        </span>
+                      ))}
+                    </p>
+                  ) : null}
+                  {item.reviewNote ? <p className="hint">Motivo: {item.reviewNote}</p> : null}
+                  {item.status === 'pending_review' && canReview ? (
+                    <div className="actions">
+                      <button className="btn btn-small btn-primary" type="button" disabled={busy} onClick={() => void reviewProposal(item, 'approve')}>
+                        Aprovar e adicionar à base
+                      </button>
+                      <button className="btn btn-small" type="button" disabled={busy} onClick={() => void reviewProposal(item, 'reject')}>
+                        Rejeitar
+                      </button>
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </section>
 
       <section className="panel">

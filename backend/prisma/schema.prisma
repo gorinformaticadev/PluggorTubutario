@@ -108,10 +108,35 @@ model Chunk {
   document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
   content    String
   embedding  String?  // JSON array de números
+  embeddingModel String? // modelo usado para gerar o embedding
+  embeddingDim   Int?    // dimensão do vetor
   position   Int      @default(0)
   createdAt  DateTime @default(now())
 
   @@index([documentId])
+}
+
+model KnowledgeProposal {
+  id               String   @id @default(cuid())
+  orgId            String?
+  proposedByUserId String
+  conversationId   String?
+  origin           String   @default("chat") // chat | web | general | manual
+  title            String
+  content          String
+  question         String?
+  sources          String?  // JSON array de fontes {title,url,kind}
+  status           String   @default("pending_review") // pending_review | approved | rejected
+  reviewedByUserId String?
+  reviewedAt       DateTime?
+  reviewNote       String?
+  documentId       String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([status])
+  @@index([orgId])
+  @@index([proposedByUserId])
 }
 
 model Conversation {

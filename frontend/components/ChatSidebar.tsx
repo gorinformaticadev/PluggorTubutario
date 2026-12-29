@@ -3,8 +3,14 @@
 import { useEffect, useRef, useState } from 'react';
 import RobotMascot from './RobotMascot';
 
-type Source = { title: string; url?: string | null; score: number };
-type Message = { role: 'user' | 'assistant'; content: string; sources?: Source[] };
+type Source = { title: string; url?: string | null; score: number; kind?: string };
+type Message = {
+  role: 'user' | 'assistant';
+  content: string;
+  sources?: Source[];
+  mode?: string;
+  proposalId?: string;
+};
 type OrgOption = { id: string; name: string };
 
 export default function ChatSidebar({
@@ -57,61 +63,152 @@ export default function ChatSidebar({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  function updateAssistant(updater: (msg: Message) => Message) {
+    setMessages((m) => {
+      const copy = [...m];
+      for (let i = copy.length - 1; i >= 0; i--) {
+        if (copy[i].role === 'assistant') {
+          copy[i] = updater(copy[i]);
+          return copy;
+        }
+      }
+      return [...copy, updater({ role: 'assistant', content: '' })];
+    });
+  }
+
+  async function sendFallback(text: string, conversationAtSend: string | undefined, orgAtSend: string) {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({
+        message: text,
+        conversationId: conversationAtSend,
+        ...(conversationAtSend ? {} : orgAtSend ? { orgId: orgAtSend } : {}),
+      }),
+    });
+    let data: {
+      reply?: string;
+      conversationId?: string;
+      sources?: Source[];
+      mode?: string;
+      proposalId?: string;
+      message?: string | string[];
+    } | null = null;
+    const contentType = res.headers.get('content-type') ?? '';
+    if (contentType.includes('application/json')) {
+      data = await res.json().catch(() => null);
+    } else {
+      const raw = await res.text().catch(() => '');
+      data = raw ? { message: 'O servidor retornou uma resposta inválida.' } : null;
+    }
+    if (!res.ok) {
+      const rawMessage = data?.message;
+      const message = Array.isArray(rawMessage)
+        ? rawMessage.join(' ')
+        : rawMessage || `Erro ao consultar o chat (${res.status}).`;
+      updateAssistant(() => ({ role: 'assistant', content: message }));
+      return;
+    }
+    if (data?.conversationId) setConversationId(data.conversationId);
+    updateAssistant(() => ({
+      role: 'assistant',
+      content: data?.reply || 'Sem resposta do modelo.',
+      sources: data?.sources,
+      mode: data?.mode,
+      proposalId: data?.proposalId,
+    }));
+  }
+
   async function send() {
     const text = input.trim();
     if (!text || loading) {
       return;
     }
-    setMessages((m) => [...m, { role: 'user', content: text }]);
+    const conversationAtSend = conversationId;
+    const orgAtSend = orgId;
+    setMessages((m) => [...m, { role: 'user', content: text }, { role: 'assistant', content: '' }]);
     setInput('');
     setLoading(true);
+    let streamed = false;
     try {
-      const res = await fetch('/api/chat', {
+      const res = await fetch('/api/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ message: text, conversationId, ...(conversationId ? {} : orgId ? { orgId } : {}) }),
+        body: JSON.stringify({
+          message: text,
+          conversationId: conversationAtSend,
+          ...(conversationAtSend ? {} : orgAtSend ? { orgId: orgAtSend } : {}),
+        }),
       });
-
-      let data: {
-        reply?: string;
-        conversationId?: string;
-        sources?: Source[];
-        message?: string | string[];
-      } | null = null;
       const contentType = res.headers.get('content-type') ?? '';
-      if (contentType.includes('application/json')) {
-        data = await res.json().catch(() => null);
-      } else {
-        const raw = await res.text().catch(() => '');
-        data = raw ? { message: 'O servidor retornou uma resposta inválida.' } : null;
-      }
-
-      if (!res.ok) {
-        const rawMessage = data?.message;
-        const message = Array.isArray(rawMessage)
-          ? rawMessage.join(' ')
-          : rawMessage || `Erro ao consultar o chat (${res.status}).`;
-        setMessages((m) => [...m, { role: 'assistant', content: message }]);
+      if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
+        await sendFallback(text, conversationAtSend, orgAtSend);
         return;
       }
-
-      if (data?.conversationId) {
-        setConversationId(data.conversationId);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let eventError = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sep: number;
+        while ((sep = buffer.indexOf('\n\n')) >= 0) {
+          const block = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 2);
+          const dataLine = block
+            .split('\n')
+            .filter((line) => line.startsWith('data:'))
+            .map((line) => line.slice(5).trim())
+            .join('');
+          if (!dataLine) continue;
+          let payload: any;
+          try {
+            payload = JSON.parse(dataLine);
+          } catch {
+            continue;
+          }
+          if (payload.event === 'meta' && payload.conversationId) {
+            setConversationId(payload.conversationId);
+          } else if (payload.event === 'token' && typeof payload.token === 'string') {
+            streamed = true;
+            updateAssistant((msg) => ({ ...msg, content: msg.content + payload.token }));
+          } else if (payload.event === 'done') {
+            if (payload.conversationId) setConversationId(payload.conversationId);
+            updateAssistant((msg) => ({
+              ...msg,
+              content: payload.reply || msg.content || 'Sem resposta do modelo.',
+              sources: payload.sources,
+              mode: payload.mode,
+              proposalId: payload.proposalId,
+            }));
+          } else if (payload.event === 'error') {
+            eventError = payload.message || 'Falha ao processar a resposta.';
+          }
+        }
       }
-      setMessages((m) => [
-        ...m,
-        {
-          role: 'assistant',
-          content: data?.reply || 'Sem resposta do modelo.',
-          sources: data?.sources,
-        },
-      ]);
+      if (eventError) {
+        if (!streamed) {
+          await sendFallback(text, conversationAtSend, orgAtSend);
+        } else {
+          updateAssistant((msg) => ({
+            ...msg,
+            content: msg.content || eventError,
+          }));
+        }
+      } else if (!streamed) {
+        // Nenhum token recebido: garante uma resposta visível.
+        updateAssistant((msg) => ({ ...msg, content: msg.content || 'Sem resposta do modelo.' }));
+      }
     } catch {
-      setMessages((m) => [
-        ...m,
-        { role: 'assistant', content: 'Erro de comunicação com o servidor.' },
-      ]);
+      try {
+        await sendFallback(text, conversationAtSend, orgAtSend);
+      } catch {
+        updateAssistant(() => ({ role: 'assistant', content: 'Erro de comunicação com o servidor.' }));
+      }
     } finally {
       setLoading(false);
     }
@@ -202,14 +299,25 @@ export default function ChatSidebar({
               <div className="chat-empty-icon">✦</div>
               <strong>Como posso ajudar?</strong>
               <p>
-                Faça perguntas sobre tributação e sistemas de gestão. As respostas usam a base de
-                conhecimento cadastrada.
+                Faça perguntas sobre tributação e sistemas de gestão. O assistente consulta a base
+                de conhecimento; quando necessário, pesquisa na internet e indica as fontes.
               </p>
             </div>
           ) : null}
           {messages.map((m, i) => (
             <div key={i} className={`chat-row ${m.role}`}>
               <div className={`chat-bubble ${m.role}`}>
+                {m.role === 'assistant' && m.mode && m.mode !== 'base' && m.content ? (
+                  <div className="chat-sources" style={{ marginTop: 0, marginBottom: 6 }}>
+                    <span>
+                      {m.mode === 'web'
+                        ? 'Pesquisa na web'
+                        : m.mode === 'general'
+                          ? 'Resposta geral (sem documento na base)'
+                          : ''}
+                    </span>
+                  </div>
+                ) : null}
                 <div className="chat-text">{m.content}</div>
                 {m.sources && m.sources.length > 0 ? (
                   <div className="chat-sources">
@@ -224,10 +332,16 @@ export default function ChatSidebar({
                           ) : (
                             s.title
                           )}{' '}
+                          {s.kind === 'web' ? <span className="chat-source-score">web</span> : null}{' '}
                           <span className="chat-source-score">{Math.round(s.score * 100)}%</span>
                         </li>
                       ))}
                     </ul>
+                  </div>
+                ) : null}
+                {m.role === 'assistant' && m.proposalId && m.content ? (
+                  <div className="chat-sources">
+                    <span>Proposta de conhecimento enviada para revisão do administrador.</span>
                   </div>
                 ) : null}
               </div>

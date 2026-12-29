@@ -18,6 +18,8 @@ import { AuditModule } from './audit/audit.module';
 import { DeletionModule } from './deletion/deletion.module';
 import { LlmModule } from './llm/llm.module';
 import { GovernanceModule } from './governance/governance.module';
+import { ProposalsService } from './proposals/proposals.service';
+import { ProposalsController } from './proposals/proposals.controller';
 
 @Module({
   imports: [
@@ -30,7 +32,7 @@ import { GovernanceModule } from './governance/governance.module';
     LlmModule,
     GovernanceModule,
   ],
-  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController],
-  providers: [UsersService, PrivacyService, RagService],
+  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController, ProposalsController],
+  providers: [UsersService, PrivacyService, RagService, ProposalsService],
 })
 export class AppModule {}

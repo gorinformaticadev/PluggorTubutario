@@ -21,7 +21,19 @@ Fluxo RAG: documentos e links (com proteção SSRF) passam pelo Privacy Guard, s
 | `HOST` / `PORT` | `127.0.0.1` / `3001` | bind do backend |
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | endpoint do Ollama |
 | `OLLAMA_MODEL` | `qwen2.5:3b` | modelo de chat |
-| `OLLAMA_EMBED_MODEL` | vazio (desativado) | modelo de embeddings (ex.: `nomic-embed-text`) |
+| `OLLAMA_EMBED_MODEL` | `nomic-embed-text` (instalador) | modelo de embeddings; vazio desativa a busca semântica |
+| `LLM_PROVIDER` | `ollama` | provedor de IA: `ollama` ou `openai` (compatível com OpenAI) |
+| `LLM_API_BASE_URL` | `https://api.openai.com/v1` | endpoint do provedor compatível com OpenAI |
+| `LLM_API_KEY` | vazio | chave do provedor compatível com OpenAI |
+| `LLM_MODEL` | `OLLAMA_MODEL` | modelo de chat no provedor `openai` |
+| `LLM_FAST_MODEL` | `OLLAMA_MODEL` | modelo rápido (opcional) |
+| `LLM_EMBED_PROVIDER` | `ollama` | com `LLM_PROVIDER=openai`, use `openai` para embeddings no mesmo provedor |
+| `WEB_SEARCH_ENABLED` | `true` | ativa pesquisa automática na internet quando a base não tem a resposta |
+| `WEB_SEARCH_MAX_RESULTS` | `4` (1-8) | número máximo de fontes externas |
+| `WEB_SEARCH_PAGE_CHARS` | `2500` | caracteres lidos por página externa |
+| `SEARXNG_URL` | vazio | instância SearXNG própria (opcional) |
+| `BRAVE_SEARCH_API_KEY` | vazio | chave Brave Search (opcional) |
+| `TAVILY_API_KEY` | vazio | chave Tavily (opcional) |
 | `LLM_MAX_CONCURRENCY` | `2` (mín. 1) | semáforo LLM |
 | `LLM_MAX_QUEUE` | `10` (mín. 0) | fila do semáforo LLM |
 | `LLM_TIMEOUT_MS` | `60000` generate / `240000` chat | timeout do modelo |

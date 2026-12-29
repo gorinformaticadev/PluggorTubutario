@@ -117,6 +117,12 @@ export class DocumentsController {
     return { documents: docs };
   }
 
+  @Get('embeddings/stats')
+  @Roles('SUPER_ADMIN')
+  async embeddingStats() {
+    return this.rag.embeddingStats();
+  }
+
   @Get(':id')
   async get(@Param('id') id: string, @Req() req: any) {
     const doc = await this.prisma.document.findUnique({
@@ -281,6 +287,12 @@ export class DocumentsController {
     }
   }
 
+  @Post('reindex-embeddings')
+  @Roles('SUPER_ADMIN')
+  async reindexEmbeddings(@Body() body: { onlyMissing?: boolean }) {
+    return this.rag.reindexEmbeddings({ onlyMissing: Boolean(body?.onlyMissing) });
+  }
+
   @Post('sync-links')
   @Roles('SUPER_ADMIN')
   async syncAllLinks() {
@@ -318,6 +330,7 @@ export class DocumentsController {
       throw new NotFoundException('Documento não encontrado.');
     }
     await this.prisma.document.delete({ where: { id } });
+    this.rag.invalidateIndex();
     return { ok: true };
   }
 }

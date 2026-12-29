@@ -14,6 +14,7 @@
 #   --clean                       Ignora restauração automática e faz instalação limpa
 #   --yes, -y                     Não pergunta nada (confirmações automáticas)
 #   --model NOME                  Modelo do Ollama a usar (padrão: qwen2.5:3b)
+#   --embed-model NOME            Modelo de embeddings (padrão: nomic-embed-text)
 #   --skip-model                  Não baixa modelo do Ollama
 #   --domain HOST                 Domínio público para o Nginx/HTTPS
 #   --email EMAIL                 E-mail para o Let's Encrypt (Certbot)
@@ -70,6 +71,8 @@ DOMAIN=""
 EMAIL=""
 MODEL="${TRIBUTAI_MODEL:-qwen2.5:3b}"
 MODEL_EXPLICIT=0
+EMBED_MODEL="${TRIBUTAI_EMBED_MODEL:-nomic-embed-text}"
+EMBED_MODEL_EXPLICIT=0
 SKIP_MODEL=0
 ASSUME_YES=0
 PURGE=0
@@ -176,7 +179,8 @@ Opções:
   --clean                Ignora restauração automática; força instalação limpa
   --yes, -y              Não solicita confirmações
   --model NOME           Modelo do Ollama (padrão: qwen2.5:3b)
-  --skip-model           Não baixa modelo do Ollama
+  --embed-model NOME     Modelo de embeddings (padrão: nomic-embed-text; vazio desativa)
+  --skip-model           Não baixa modelos do Ollama
   --domain HOST          Domínio público para Nginx/HTTPS
   --email EMAIL          E-mail para o Let's Encrypt
   --admin-phone TELEFONE Telefone do SUPER_ADMIN inicial (padrão: 5500000000000)
@@ -212,6 +216,10 @@ parse_args() {
       --model)
         [ $# -ge 2 ] || die "--model requer um nome."
         MODEL="$2"; MODEL_EXPLICIT=1; shift 2
+        ;;
+      --embed-model)
+        [ $# -ge 2 ] || die "--embed-model requer um nome (use vazio para desativar)."
+        EMBED_MODEL="$2"; EMBED_MODEL_EXPLICIT=1; shift 2
         ;;
       --domain)
         [ $# -ge 2 ] || die "--domain requer um valor."
@@ -785,6 +793,29 @@ ensure_model() {
   log "Modelo instalado: $MODEL"
 }
 
+ensure_embed_model() {
+  [ -n "$EMBED_MODEL" ] || return 0
+  [ "$EMBED_MODEL" = "$MODEL" ] && return 0
+  if ollama show "$EMBED_MODEL" >/dev/null 2>&1; then
+    log "Modelo de embeddings já instalado: $EMBED_MODEL"
+    return 0
+  fi
+  if [ "$SKIP_MODEL" = "1" ]; then
+    warn "Modelo de embeddings $EMBED_MODEL não instalado (--skip-model)."
+    return 0
+  fi
+  log "Baixando modelo de embeddings $EMBED_MODEL (pode demorar alguns minutos)..."
+  if ! ollama pull "$EMBED_MODEL" >> "$LOG_FILE" 2>&1; then
+    tail -n 20 "$LOG_FILE" >&2 || true
+    warn "Falha ao baixar o modelo de embeddings $EMBED_MODEL; busca lexical continuará ativa."
+    return 0
+  fi
+  if ollama show "$EMBED_MODEL" >/dev/null 2>&1; then
+    log "Modelo de embeddings instalado: $EMBED_MODEL"
+  fi
+  return 0
+}
+
 # -----------------------------------------------------------------------------
 # Configuração e deploy
 # -----------------------------------------------------------------------------
@@ -802,6 +833,8 @@ PORT=3001
 DATABASE_URL="$DB_URL"
 OLLAMA_URL=$OLLAMA_URL
 OLLAMA_MODEL=$MODEL
+OLLAMA_EMBED_MODEL=$EMBED_MODEL
+WEB_SEARCH_ENABLED=true
 JWT_SECRET=$jwt
 DELETION_HMAC_KEY=$deletion_hmac_key
 DELETION_ENCRYPTION_KEY=$deletion_encryption_key
@@ -813,6 +846,14 @@ EOF
     set_env_var "$be" TRIBUTAI_VERSION "$VERSION"
     set_env_var "$be" OLLAMA_URL "$OLLAMA_URL"
     if [ "$MODEL_EXPLICIT" = "1" ]; then set_env_var "$be" OLLAMA_MODEL "$MODEL"; fi
+    if [ "$EMBED_MODEL_EXPLICIT" = "1" ]; then
+      set_env_var "$be" OLLAMA_EMBED_MODEL "$EMBED_MODEL"
+    elif ! grep -q '^OLLAMA_EMBED_MODEL=' "$be"; then
+      set_env_var "$be" OLLAMA_EMBED_MODEL "$EMBED_MODEL"
+    fi
+    if ! grep -q '^WEB_SEARCH_ENABLED=' "$be"; then
+      set_env_var "$be" WEB_SEARCH_ENABLED "true"
+    fi
     # Garante chaves de deleção em instalações prévias (mínimo 32 caracteres).
     if ! grep -q '^DELETION_HMAC_KEY=' "$be"; then
       set_env_var "$be" DELETION_HMAC_KEY "$(openssl rand -hex 32)"
@@ -1504,15 +1545,23 @@ do_install_flow() {
     stop_services
   fi
 
-  if [ "$MODEL_EXPLICIT" = "0" ] && [ -f "$CONFIG_DIR/backend.env" ]; then
-    active_model="$(get_env "$CONFIG_DIR/backend.env" OLLAMA_MODEL)"
-    if [ -n "$active_model" ]; then MODEL="$active_model"; fi
+  local active_embed_model=""
+  if [ -f "$CONFIG_DIR/backend.env" ]; then
+    if [ "$MODEL_EXPLICIT" = "0" ]; then
+      active_model="$(get_env "$CONFIG_DIR/backend.env" OLLAMA_MODEL)"
+      if [ -n "$active_model" ]; then MODEL="$active_model"; fi
+    fi
+    if [ "$EMBED_MODEL_EXPLICIT" = "0" ]; then
+      active_embed_model="$(get_env "$CONFIG_DIR/backend.env" OLLAMA_EMBED_MODEL)"
+      if [ -n "$active_embed_model" ]; then EMBED_MODEL="$active_embed_model"; fi
+    fi
   fi
 
   ensure_config
   resolve_templates
   ensure_ollama
   ensure_model
+  ensure_embed_model
   deploy_app
   build_app
   migrate_database
