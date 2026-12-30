@@ -1,0 +1,42 @@
+import { Body, Controller, Post, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
+import { IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { AuthGuard } from '../auth/auth.guard';
+import type { RequestLike } from '../auth/auth.types';
+import { PrivacyService } from '../privacy/privacy.service';
+import { FiscalInvestigationService } from './fiscal-investigation.service';
+
+class FiscalEvidenceDto {
+  @IsString()
+  @MinLength(1)
+  @MaxLength(8000)
+  question!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  orgId?: string;
+}
+
+/** Read-only evidence endpoint. Web research is intentionally not exposed until
+ * redaction and provenance policies are validated end-to-end.
+ */
+@Controller('fiscal/evidence')
+@UseGuards(AuthGuard)
+export class FiscalEvidenceController {
+  constructor(private readonly investigation: FiscalInvestigationService, private readonly privacy: PrivacyService) {}
+
+  @Post()
+  async search(@Body() dto: FiscalEvidenceDto, @Req() req: RequestLike) {
+    const userId = String(req.user?.id ?? '');
+    if (!userId) throw new UnauthorizedException('Não autenticado.');
+    const question = this.privacy.mask(dto.question).masked;
+    const result = await this.investigation.investigate({ userId, orgId: dto.orgId, question });
+    return {
+      ...result,
+      base: result.base.map((item) => ({
+        ...item,
+        content: this.privacy.mask(item.content).masked,
+      })),
+    };
+  }
+}

@@ -21,6 +21,8 @@ import { AiModule } from './ai/ai.module';
 import { GovernanceModule } from './governance/governance.module';
 import { ProposalsService } from './proposals/proposals.service';
 import { ProposalsController } from './proposals/proposals.controller';
+import { FiscalInvestigationService } from './agent/fiscal-investigation.service';
+import { FiscalEvidenceController } from './agent/fiscal-evidence.controller';
 
 @Module({
   imports: [
@@ -34,7 +36,7 @@ import { ProposalsController } from './proposals/proposals.controller';
     AiModule,
     GovernanceModule,
   ],
-  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController, ProposalsController],
-  providers: [UsersService, PrivacyService, RagService, ProposalsService],
+  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController, ProposalsController, FiscalEvidenceController],
+  providers: [UsersService, PrivacyService, RagService, ProposalsService, FiscalInvestigationService],
 })
 export class AppModule {}
