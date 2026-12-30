@@ -36,6 +36,8 @@ export class FiscalEvidenceController {
       base: result.base.map((item) => ({
         ...item,
         content: this.privacy.mask(item.content).masked,
+        documentTitle: this.privacy.mask(item.documentTitle).masked,
+        source: item.source ? this.privacy.mask(item.source).masked : null,
       })),
     };
   }
