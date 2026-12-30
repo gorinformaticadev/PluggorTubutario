@@ -98,7 +98,7 @@ export class WebSearchService {
     return (process.env.WEB_SEARCH_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
   }
 
-  private maxResults(): number {
+  maxResults(): number {
     return strictInt(process.env.WEB_SEARCH_MAX_RESULTS, DEFAULT_MAX_RESULTS, 1, 8);
   }
 
@@ -118,17 +118,28 @@ export class WebSearchService {
     }
 
     const discovered = await this.discover(clean);
+    const results = await this.enrichDiscovered(discovered, this.maxResults());
+    this.storeCache(key, results);
+    return results;
+  }
+
+  /**
+   * Filtra URLs privadas, seleciona origens distintas e completa o conteudo das paginas.
+   * Reutilizado pelos adaptadores de pesquisa da central de IA.
+   */
+  async enrichDiscovered(
+    discovered: { title: string; url: string; snippet: string; source: string }[],
+    maxResults: number = this.maxResults(),
+  ): Promise<WebSearchResult[]> {
     const found = discovered.filter((item) => isPublicHttpUrl(item.url));
     if (found.length === 0) {
-      this.storeCache(key, []);
       return [];
     }
-
     // Mantem ate N resultados e prioriza origens distintas (varias fontes).
     const selected: typeof found = [];
     const hosts = new Set<string>();
     for (const item of found) {
-      if (selected.length >= this.maxResults()) break;
+      if (selected.length >= maxResults) break;
       let host = '';
       try {
         host = new URL(item.url).hostname.toLowerCase();
@@ -140,7 +151,7 @@ export class WebSearchService {
       selected.push(item);
     }
     for (const item of found) {
-      if (selected.length >= this.maxResults()) break;
+      if (selected.length >= maxResults) break;
       if (!selected.some((s) => s.url === item.url)) selected.push(item);
     }
 
@@ -169,9 +180,7 @@ export class WebSearchService {
         };
       }),
     );
-    const results = enriched.filter((r) => r.content.trim().length > 0);
-    this.storeCache(key, results);
-    return results;
+    return enriched.filter((r) => r.content.trim().length > 0);
   }
 
   private storeCache(key: string, results: WebSearchResult[]): void {

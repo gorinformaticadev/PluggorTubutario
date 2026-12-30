@@ -3,13 +3,20 @@ import { PrismaService } from '../prisma/prisma.service';
 import { LlmService, LlmChatMessage } from '../llm/llm.service';
 import { expandQueryTerms } from './query-expansion';
 import { WebSearchService } from './web-search.service';
+import { sanitizeError } from '../ai/credential-crypto';
 
 const CHUNK_SIZE = 700;
 const CHUNK_OVERLAP = 120;
-const TOP_K = 8;
-const INDEX_TTL_MS = 60_000;
 const SEMANTIC_MIN = 0.55;
 const CONTEXT_CHAR_BUDGET = 4000;
+const INDEX_TTL_MS = 60_000;
+const QUERY_CACHE_TTL_MS = 60_000;
+const QUERY_CACHE_MAX = 200;
+const FTS_CANDIDATES = 150;
+const SEMANTIC_CANDIDATES = 60;
+const CANDIDATE_FETCH_LIMIT = 220;
+const DEFAULT_TOP_K = 6;
+const EMBEDDING_CACHE_MAX = 100;
 
 const NO_INFO_REPLY =
   'Não encontrei informações sobre isso na base de conhecimento cadastrada. ' +
@@ -36,7 +43,31 @@ export interface ChatTurn {
   content: string;
 }
 
-interface IndexEntry {
+export interface SearchMetrics {
+  at: number;
+  scope: string;
+  cacheHit: boolean;
+  lexicalSource: 'fts' | 'legacy' | 'none';
+  expansionMs: number;
+  lexicalMs: number;
+  semanticMs: number;
+  scoringMs: number;
+  totalMs: number;
+  candidates: number;
+  results: number;
+  chunksInScope: number;
+}
+
+interface SemanticCache {
+  key: string;
+  chunkIds: string[];
+  vectors: Float32Array[];
+  models: (string | null)[];
+  dim: number;
+  builtAt: number;
+}
+
+interface LegacyEntry {
   chunkId: string;
   content: string;
   documentTitle: string;
@@ -51,13 +82,19 @@ interface IndexEntry {
   hasEmbedding: boolean;
 }
 
-interface ScopeIndex {
-  version: number;
-  builtAt: number;
-  entries: IndexEntry[];
+interface LegacyIndex {
+  entries: LegacyEntry[];
   postings: Map<string, number[]>;
   titlePostings: Map<string, number[]>;
   avgLen: number;
+}
+
+interface ScopeIndex {
+  version: number;
+  builtAt: number;
+  ftsAvailable: boolean | null;
+  semantic: SemanticCache | null;
+  legacy?: LegacyIndex;
 }
 
 const STOPWORDS = new Set([
@@ -131,7 +168,7 @@ function tokenize(value: string, removeStopwords = true): string[] {
   return out;
 }
 
-function cosine(a: number[], b: number[]): number {
+function cosine(a: number[] | Float32Array, b: number[] | Float32Array): number {
   if (a.length === 0 || b.length === 0 || a.length !== b.length) {
     return 0;
   }
@@ -139,9 +176,11 @@ function cosine(a: number[], b: number[]): number {
   let na = 0;
   let nb = 0;
   for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
+    const av = a[i];
+    const bv = b[i];
+    dot += av * bv;
+    na += av * av;
+    nb += bv * bv;
   }
   const denom = Math.sqrt(na) * Math.sqrt(nb);
   return denom === 0 ? 0 : dot / denom;
@@ -157,12 +196,34 @@ function parseEmbedding(raw: string | null): number[] | null {
   }
 }
 
+function buildFtsMatch(terms: string[]): string {
+  const unique = Array.from(
+    new Set(
+      terms
+        .map((t) => t.replace(/[^a-z0-9]/g, ''))
+        .filter((t) => t.length >= 2),
+    ),
+  ).slice(0, 40);
+  if (unique.length === 0) return '';
+  return unique.map((t) => (t.length >= 4 ? `"${t}"*` : `"${t}"`)).join(' OR ');
+}
+
+function percentile(values: number[], p: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return Number(sorted[idx].toFixed(2));
+}
+
 @Injectable()
 export class RagService {
   private readonly logger = new Logger('RagService');
   private embeddingWarned = false;
   private readonly web = new WebSearchService();
-  private readonly indexCache = new Map<string, ScopeIndex>();
+  readonly indexCache = new Map<string, ScopeIndex>();
+  readonly queryCache = new Map<string, { at: number; results: SearchResult[]; version: number }>();
+  private readonly queryEmbeddingCache = new Map<string, number[]>();
+  private readonly recentMetrics: SearchMetrics[] = [];
   private indexVersion = 0;
 
   constructor(private readonly prisma: PrismaService, private readonly llm: LlmService) {}
@@ -175,21 +236,46 @@ export class RagService {
     return process.env.OLLAMA_MODEL ?? 'qwen2.5:3b';
   }
 
-  private embedModel(): string | null {
+  private embedModelEnv(): string | null {
     return process.env.OLLAMA_EMBED_MODEL?.trim() || null;
   }
 
-  /** Invalida o índice lexical em memória (após ingestão/edição/reindexação). */
+  private defaultTopK(): number {
+    const raw = process.env.RAG_TOP_K;
+    if (!raw) return DEFAULT_TOP_K;
+    const n = Number(raw.trim());
+    if (!Number.isInteger(n) || n < 1 || n > 12) return DEFAULT_TOP_K;
+    return n;
+  }
+
+  /** Invalida o índice em memória e o cache de consultas (após ingestão/edição/reindexação). */
   invalidateIndex(): void {
     this.indexVersion++;
     this.indexCache.clear();
+    this.queryCache.clear();
   }
 
   /**
-   * Gera embedding via LlmService (centralizado).
+   * Modelo de embeddings efetivo. Consulta a central de IA quando o LlmService oferece
+   * resolução dinâmica; senão usa OLLAMA_EMBED_MODEL (compatibilidade e testes).
    */
-  async embed(text: string): Promise<number[] | null> {
-    const model = this.embedModel();
+  private async resolveEmbedModel(): Promise<string | null> {
+    const llm: any = this.llm;
+    if (typeof llm?.resolveEmbeddingModel === 'function') {
+      try {
+        const resolved = await llm.resolveEmbeddingModel();
+        if (resolved === undefined) return this.embedModelEnv();
+        return resolved || null;
+      } catch {
+        return this.embedModelEnv();
+      }
+    }
+    return this.embedModelEnv();
+  }
+
+  /** Gera embedding (via central quando configurada, senão LlmService com env). */
+  async embed(text: string, modelOverride?: string): Promise<number[] | null> {
+    const model = modelOverride ?? (await this.resolveEmbedModel());
     if (!model) return null;
     try {
       return await this.llm.embed(text, model);
@@ -206,17 +292,25 @@ export class RagService {
   // Construção de prompts (base, web e resposta geral)
   // ---------------------------------------------------------------------------
 
-  private contextExcerpts(context: SearchResult[]): string {
+  private selectContext(context: SearchResult[]): SearchResult[] {
     let usedChars = 0;
     const chosen: SearchResult[] = [];
+    const seen = new Set<string>();
     for (const c of context) {
       const remaining = CONTEXT_CHAR_BUDGET - usedChars;
       if (remaining < 200) break;
+      const key = normalize(c.content).slice(0, 120);
+      if (key && seen.has(key)) continue;
+      seen.add(key);
       const content = c.content.length > remaining ? `${c.content.slice(0, remaining)}...` : c.content;
       chosen.push({ ...c, content });
       usedChars += content.length;
     }
-    return chosen
+    return chosen;
+  }
+
+  private contextExcerpts(context: SearchResult[]): string {
+    return this.selectContext(context)
       .map((c, i) => {
         const fonte = c.source ? ` | Fonte: ${c.source}` : '';
         return `[${i + 1}] Título: ${c.documentTitle}${fonte}\n${c.content}`;
@@ -324,27 +418,27 @@ export class RagService {
     ];
   }
 
-  private async runChat(messages: LlmChatMessage[], timeoutMs = 240000): Promise<string> {
+  private async runChat(messages: LlmChatMessage[], purpose: string, timeoutMs = 240000): Promise<string> {
     try {
-      const reply = await this.llm.chat(messages as any, { model: this.ollamaModel(), timeoutMs });
+      const reply = await this.llm.chat(messages as any, { model: this.ollamaModel(), timeoutMs, purpose } as any);
       return reply || 'Sem resposta do modelo.';
     } catch (err) {
-      const reason = (err as Error).name === 'AbortError' ? 'tempo esgotado' : (err as Error).message;
+      const reason = (err as Error).name === 'AbortError' ? 'tempo esgotado' : sanitizeError(err);
       return `Erro de comunicação com o Ollama: ${reason}`;
     }
   }
 
-  /** Chama o modelo de chat do Ollama com os trechos recuperados da base. */
+  /** Chama o modelo de chat com os trechos recuperados da base. */
   async generate(question: string, context: SearchResult[], history: ChatTurn[] = []): Promise<string> {
     if (context.length === 0) {
       return NO_INFO_REPLY;
     }
-    return this.runChat(this.buildContextMessages(question, context, history));
+    return this.runChat(this.buildContextMessages(question, context, history), 'chat_base');
   }
 
   /** Resposta usando conhecimento geral (sem documento cadastrado). */
   async generateGeneral(question: string, history: ChatTurn[] = []): Promise<string> {
-    return this.runChat(this.buildGeneralMessages(question, history));
+    return this.runChat(this.buildGeneralMessages(question, history), 'chat_general');
   }
 
   /** Resposta usando trechos de pesquisa web, com comparação de fontes. */
@@ -352,14 +446,14 @@ export class RagService {
     if (results.length === 0) {
       return this.generateGeneral(question, history);
     }
-    return this.runChat(this.buildWebMessages(question, results, history));
+    return this.runChat(this.buildWebMessages(question, results, history), 'chat_web');
   }
 
   /** Transmissão progressiva de tokens a partir das mensagens montadas. */
-  async *streamReply(messages: LlmChatMessage[]): AsyncGenerator<string> {
-    const stream = this.llm.chatStream?.(messages as any, { model: this.ollamaModel(), timeoutMs: 240000 });
+  async *streamReply(messages: LlmChatMessage[], purpose: string = 'chat_base'): AsyncGenerator<string> {
+    const stream = this.llm.chatStream?.(messages as any, { model: this.ollamaModel(), timeoutMs: 240000, purpose } as any);
     if (!stream) {
-      yield await this.runChat(messages);
+      yield await this.runChat(messages, purpose);
       return;
     }
     try {
@@ -367,7 +461,7 @@ export class RagService {
         yield token;
       }
     } catch (err) {
-      const reason = (err as Error).name === 'AbortError' ? 'tempo esgotado' : (err as Error).message;
+      const reason = (err as Error).name === 'AbortError' ? 'tempo esgotado' : sanitizeError(err);
       yield `\nErro de comunicação com o Ollama: ${reason}`;
     }
   }
@@ -378,20 +472,26 @@ export class RagService {
 
   /** Pesquisa na internet e devolve resultados no formato de fontes. */
   async searchWeb(query: string): Promise<SearchResult[]> {
-    if (!this.web.enabled()) return [];
+    const llm: any = this.llm;
     try {
-      const results = await this.web.search(query);
-      return results.map((r, i) => ({
+      let results: any[];
+      if (typeof llm?.searchWeb === 'function') {
+        results = await llm.searchWeb(query);
+      } else {
+        if (!this.web.enabled()) return [];
+        results = await this.web.search(query);
+      }
+      return (results ?? []).map((r: any, i: number) => ({
         chunkId: `web:${i}:${r.url}`,
         content: r.content,
-        score: Number(r.score.toFixed(2)),
+        score: Number(Number(r.score ?? 0).toFixed(2)),
         documentTitle: r.title,
         source: r.url,
         documentType: 'web',
         kind: 'web' as const,
       }));
     } catch (err) {
-      this.logger.warn(`Pesquisa web falhou: ${err instanceof Error ? err.message : 'erro'}`);
+      this.logger.warn(`Pesquisa web falhou: ${sanitizeError(err)}`);
       return [];
     }
   }
@@ -492,10 +592,10 @@ export class RagService {
     { content: string; embedding: string | null; embeddingModel: string | null; embeddingDim: number | null }[]
   > {
     const pieces = this.chunk(content);
-    const model = this.embedModel();
+    const model = await this.resolveEmbedModel();
     const rows: { content: string; embedding: string | null; embeddingModel: string | null; embeddingDim: number | null }[] = [];
     for (const piece of pieces) {
-      const emb = await this.embed(piece);
+      const emb = model ? await this.embed(piece, model) : null;
       rows.push({
         content: piece,
         embedding: emb ? JSON.stringify(emb) : null,
@@ -506,24 +606,7 @@ export class RagService {
     return rows;
   }
 
-  private async createChunks(documentId: string, content: string, client: any = this.prisma): Promise<number> {
-    const rows = await this.prepareChunkRows(content);
-    for (let i = 0; i < rows.length; i++) {
-      await client.chunk.create({
-        data: {
-          documentId,
-          content: rows[i].content,
-          embedding: rows[i].embedding,
-          embeddingModel: rows[i].embeddingModel,
-          embeddingDim: rows[i].embeddingDim,
-          position: i,
-        },
-      });
-    }
-    return rows.length;
-  }
-
-  /** Ingere um documento: cria registro, trechos e busca semantica (quando configurada). */
+  /** Ingere um documento: cria registro, trechos, índice lexical (FTS5 via trigger) e embeddings. */
   async ingest(
     title: string,
     content: string,
@@ -546,7 +629,20 @@ export class RagService {
       },
     });
     try {
-      const count = await this.createChunks(doc.id, content);
+      const rows = await this.prepareChunkRows(content);
+      for (let i = 0; i < rows.length; i++) {
+        await this.prisma.chunk.create({
+          data: {
+            documentId: doc.id,
+            content: rows[i].content,
+            embedding: rows[i].embedding,
+            embeddingModel: rows[i].embeddingModel,
+            embeddingDim: rows[i].embeddingDim,
+            position: i,
+          },
+        });
+      }
+      const count = rows.length;
       await this.prisma.document.update({
         where: { id: doc.id },
         data: { status: 'ready', chunkCount: count, syncError: null },
@@ -629,7 +725,7 @@ export class RagService {
   }
 
   // ---------------------------------------------------------------------------
-  // Índice lexical em cache + busca híbrida (BM25 + semântica + expansão)
+  // Índice lexical (FTS5 na ingestão) + cache semântico + busca híbrida
   // ---------------------------------------------------------------------------
 
   private scopeKey(scope?: { orgIds?: string[]; orgId?: string }): string {
@@ -640,29 +736,103 @@ export class RagService {
   private docFilterFor(scopeKey: string): any {
     if (scopeKey.startsWith('org:')) {
       const orgId = scopeKey.slice(4);
-      return { status: 'ready', OR: [{ orgId: null }, { orgId }] };
+      return { status: 'ready', OR: [{ orgId: null }, { orgId: { in: [orgId] } }] };
     }
     return { status: 'ready', orgId: null };
   }
 
-  private async getIndex(scopeKey: string): Promise<ScopeIndex> {
+  private async getScopeIndex(scopeKey: string): Promise<ScopeIndex> {
     const cached = this.indexCache.get(scopeKey);
-    if (
-      cached &&
-      cached.version === this.indexVersion &&
-      Date.now() - cached.builtAt < INDEX_TTL_MS
-    ) {
+    if (cached && cached.version === this.indexVersion && Date.now() - cached.builtAt < INDEX_TTL_MS) {
       return cached;
     }
+    const fresh: ScopeIndex = {
+      version: this.indexVersion,
+      builtAt: Date.now(),
+      ftsAvailable: null,
+      semantic: null,
+    };
+    if (this.indexCache.size > 50) this.indexCache.clear();
+    this.indexCache.set(scopeKey, fresh);
+    return fresh;
+  }
+
+  private async ftsQuery(sql: string, params: any[]): Promise<any[]> {
+    return (await this.prisma.$queryRawUnsafe(sql, ...params)) as any[];
+  }
+
+  private scopeSql(scopeKey: string, params: any[]): string {
+    if (scopeKey.startsWith('org:')) {
+      params.push(scopeKey.slice(4));
+      return '(d."orgId" IS NULL OR d."orgId" = ?)';
+    }
+    return 'd."orgId" IS NULL';
+  }
+
+  private async lexicalFts(
+    scopeKey: string,
+    match: string,
+  ): Promise<{ rows: { chunkId: string; score: number }[]; chunksInScope: number }> {
+    const params: any[] = [match];
+    const scopeWhere = this.scopeSql(scopeKey, params);
+    params.push(FTS_CANDIDATES);
+    const sql = `SELECT f."chunkId" AS chunkId, bm25("ChunkFts") AS rank
+      FROM "ChunkFts" f
+      JOIN "Chunk" c ON c."id" = f."chunkId"
+      JOIN "Document" d ON d."id" = c."documentId"
+      WHERE "ChunkFts" MATCH ? AND d."status" = 'ready' AND ${scopeWhere}
+      ORDER BY rank
+      LIMIT ?`;
+    const rows = await this.ftsQuery(sql, params);
+    const countParams: any[] = [match];
+    const countScope = this.scopeSql(scopeKey, countParams);
+    const countSql = `SELECT COUNT(*) AS c FROM "ChunkFts" f
+      JOIN "Chunk" c ON c."id" = f."chunkId"
+      JOIN "Document" d ON d."id" = c."documentId"
+      WHERE "ChunkFts" MATCH ? AND d."status" = 'ready' AND ${countScope}`;
+    let chunksInScope = rows.length;
+    try {
+      const countRows = await this.ftsQuery(countSql, countParams);
+      chunksInScope = Number(countRows?.[0]?.c ?? rows.length);
+    } catch {
+      // contagem é apenas métrica
+    }
+    return {
+      rows: rows.map((r) => ({
+        chunkId: String(r.chunkId),
+        // bm25: quanto mais negativo, melhor.
+        score: Math.max(0.0001, -Number(r.rank ?? 0)),
+      })),
+      chunksInScope,
+    };
+  }
+
+  private async ftsTermCount(scopeKey: string, term: string): Promise<number> {
+    try {
+      const params: any[] = [buildFtsMatch([term])];
+      const scopeWhere = this.scopeSql(scopeKey, params);
+      const sql = `SELECT COUNT(*) AS c FROM "ChunkFts" f
+        JOIN "Chunk" c ON c."id" = f."chunkId"
+        JOIN "Document" d ON d."id" = c."documentId"
+        WHERE "ChunkFts" MATCH ? AND d."status" = 'ready' AND ${scopeWhere}`;
+      const rows = await this.ftsQuery(sql, params);
+      return Number(rows?.[0]?.c ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Índice lexical legado em memória (usado apenas quando o FTS5 não está disponível, ex.: PostgreSQL). */
+  private async legacyIndex(scopeKey: string, index: ScopeIndex): Promise<LegacyIndex> {
+    if (index.legacy) return index.legacy;
     const allChunks = await this.prisma.chunk.findMany({
       where: { document: this.docFilterFor(scopeKey) },
       include: { document: { select: { title: true, source: true, type: true, orgId: true } } },
     });
-    const entries: IndexEntry[] = [];
+    const entries: LegacyEntry[] = [];
     const postings = new Map<string, number[]>();
     const titlePostings = new Map<string, number[]>();
     let totalTokens = 0;
-
     for (const c of allChunks) {
       const tokens = tokenize(c.content);
       const counts = new Map<string, number>();
@@ -671,7 +841,7 @@ export class RagService {
       }
       const heading = c.content.match(/^##\s+(.+)/)?.[1] ?? '';
       const titleTokens = new Set([...tokenize(c.document.title, false), ...tokenize(heading, false)]);
-      const embedding = parseEmbedding(c.embedding);
+      const embedding = null;
       const idx = entries.length;
       entries.push({
         chunkId: c.id,
@@ -685,7 +855,7 @@ export class RagService {
         normalizedContent: normalize(c.content),
         embedding,
         embeddingModel: (c as any).embeddingModel ?? null,
-        hasEmbedding: embedding !== null,
+        hasEmbedding: false,
       });
       totalTokens += tokens.length;
       for (const term of counts.keys()) {
@@ -699,27 +869,76 @@ export class RagService {
         else titlePostings.set(term, [idx]);
       }
     }
-
-    const index: ScopeIndex = {
-      version: this.indexVersion,
-      builtAt: Date.now(),
+    const legacy: LegacyIndex = {
       entries,
       postings,
       titlePostings,
       avgLen: entries.length > 0 ? totalTokens / entries.length : 1,
     };
-    if (this.indexCache.size > 50) this.indexCache.clear();
-    this.indexCache.set(scopeKey, index);
-    return index;
+    index.legacy = legacy;
+    return legacy;
   }
 
-  /** Busca os trechos mais relevantes para uma pergunta (BM25 lexical + embeddings opcionais). */
+  private async semanticVectors(
+    scopeKey: string,
+    index: ScopeIndex,
+    embedModel: string | null,
+  ): Promise<SemanticCache | null> {
+    const key = `${this.indexVersion}|${embedModel ?? ''}`;
+    if (index.semantic && index.semantic.key === key) {
+      return index.semantic;
+    }
+    const rows = await this.prisma.chunk.findMany({
+      where: {
+        document: this.docFilterFor(scopeKey),
+        embedding: { not: null },
+      },
+      select: { id: true, embedding: true, embeddingModel: true },
+    });
+    const chunkIds: string[] = [];
+    const vectors: Float32Array[] = [];
+    const models: (string | null)[] = [];
+    let dim = 0;
+    for (const row of rows) {
+      if (embedModel && row.embeddingModel && row.embeddingModel !== embedModel) continue;
+      const parsed = parseEmbedding(row.embedding);
+      if (!parsed) continue;
+      if (dim === 0) dim = parsed.length;
+      if (parsed.length !== dim) continue;
+      chunkIds.push(row.id);
+      vectors.push(Float32Array.from(parsed));
+      models.push(row.embeddingModel ?? null);
+    }
+    const cache: SemanticCache = { key, chunkIds, vectors, models, dim, builtAt: Date.now() };
+    index.semantic = cache;
+    return cache;
+  }
+
+  private async getQueryEmbedding(normalizedQuery: string, embedModel: string): Promise<number[] | null> {
+    const cacheKey = `${embedModel}|${normalizedQuery}`;
+    const cached = this.queryEmbeddingCache.get(cacheKey);
+    if (cached) return cached;
+    const emb = await this.embed(normalizedQuery, embedModel);
+    if (emb && emb.length > 0) {
+      if (this.queryEmbeddingCache.size >= EMBEDDING_CACHE_MAX) {
+        const first = this.queryEmbeddingCache.keys().next().value;
+        if (first !== undefined) this.queryEmbeddingCache.delete(first);
+      }
+      this.queryEmbeddingCache.set(cacheKey, emb);
+      return emb;
+    }
+    return null;
+  }
+
+  /** Busca os trechos mais relevantes para uma pergunta (BM25/FTS5 lexical + embeddings opcionais). */
   async search(
     query: string,
-    topK: number = TOP_K,
+    topK: number = this.defaultTopK(),
     history: ChatTurn[] = [],
     scope?: { userId?: string; orgIds?: string[]; orgId?: string },
   ): Promise<SearchResult[]> {
+    const startedAll = Date.now();
+
     // Mantem contexto de sequencia: se a pergunta atual for curta ou de follow-up,
     // combina com a ultima pergunta do usuario para melhorar a recuperacao.
     let effectiveQuery = query;
@@ -743,134 +962,332 @@ export class RagService {
       return [];
     }
     const normalizedQuery = normalize(effectiveQuery);
-    const expansionTerms = expandQueryTerms(normalizedQuery, qTerms);
-
     const scopeKey = this.scopeKey(scope);
-    const index = await this.getIndex(scopeKey);
-    if (index.entries.length === 0) {
-      return [];
-    }
-    const n = index.entries.length;
 
-    const dfOf = (term: string) => {
-      const set = new Set<number>();
-      for (const i of index.postings.get(term) ?? []) set.add(i);
-      for (const i of index.titlePostings.get(term) ?? []) set.add(i);
-      return set.size;
-    };
-    const idfOf = (term: string) => {
-      const d = dfOf(term);
-      return Math.log(1 + (n - d + 0.5) / (d + 0.5));
-    };
-
-    // Candidatos: somente trechos que contem algum termo original ou de expansao.
-    const candidateSet = new Set<number>();
-    for (const term of qTerms) {
-      for (const i of index.postings.get(term) ?? []) candidateSet.add(i);
-      for (const i of index.titlePostings.get(term) ?? []) candidateSet.add(i);
-    }
-    for (const term of expansionTerms) {
-      for (const i of index.postings.get(term) ?? []) candidateSet.add(i);
-      for (const i of index.titlePostings.get(term) ?? []) candidateSet.add(i);
-    }
-
-    // Se a pergunta cita um codigo/numero especifico ausente da base (ex.: "rejeicao 522"),
-    // nao devolve trechos genericos que poderiam gerar resposta errada.
-    const missingCode = qTerms.some(
-      (t) => /\d/.test(t) && t.length >= 3 && t.length <= 5 && dfOf(t) === 0,
+    const expansionStarted = Date.now();
+    const rawExpansions = expandQueryTerms(normalizedQuery, qTerms);
+    const expansionTerms = Array.from(
+      new Set(
+        rawExpansions
+          .flatMap((term) => tokenize(term, false))
+          .filter((t) => t.length >= 2 && !qTerms.includes(t)),
+      ),
     );
-    if (missingCode && qTerms.length <= 3) {
-      return [];
+    const expansionMs = Date.now() - expansionStarted;
+
+    const embedModel = await this.resolveEmbedModel();
+    const cacheKey = `${scopeKey}|${normalizedQuery}|${topK}|${this.indexVersion}|${embedModel ?? ''}`;
+    const cached = this.queryCache.get(cacheKey);
+    if (cached && cached.version === this.indexVersion && Date.now() - cached.at < QUERY_CACHE_TTL_MS) {
+      const totalMs = Date.now() - startedAll;
+      this.recordMetric({
+        at: Date.now(),
+        scope: scopeKey,
+        cacheHit: true,
+        lexicalSource: cached.results.length > 0 ? 'fts' : 'none',
+        expansionMs,
+        lexicalMs: 0,
+        semanticMs: 0,
+        scoringMs: 0,
+        totalMs,
+        candidates: cached.results.length,
+        results: cached.results.length,
+        chunksInScope: 0,
+      });
+      return cached.results.map((r) => ({ ...r }));
     }
 
-    const qEmb = this.embedModel() ? await this.embed(effectiveQuery) : null;
-    const embedModel = this.embedModel();
+    const index = await this.getScopeIndex(scopeKey);
 
-    // Semântica: inclui trechos com alta similaridade mesmo sem termo lexical.
-    const semanticHits = new Map<number, number>();
-    if (qEmb) {
-      for (let i = 0; i < index.entries.length; i++) {
-        const e = index.entries[i];
-        if (!e.hasEmbedding || !e.embedding) continue;
-        if (e.embeddingModel && embedModel && e.embeddingModel !== embedModel) continue;
-        const sim = cosine(qEmb, e.embedding);
-        if (sim >= SEMANTIC_MIN) {
-          semanticHits.set(i, sim);
-          candidateSet.add(i);
+    // Decide o backend lexical: FTS5 (SQLite) ou legado em memória (fallback).
+    let lexicalSource: SearchMetrics['lexicalSource'] = 'none';
+    let lexicalRows: { chunkId: string; lex: number }[] = [];
+    let chunksInScope = 0;
+    const lexicalStarted = Date.now();
+    if (index.ftsAvailable !== false) {
+      const match = buildFtsMatch([...qTerms, ...expansionTerms]);
+      if (match) {
+        try {
+          const { rows, chunksInScope: count } = await this.lexicalFts(scopeKey, match);
+          lexicalRows = rows.map((r) => ({ chunkId: r.chunkId, lex: r.score }));
+          chunksInScope = count;
+          lexicalSource = 'fts';
+          index.ftsAvailable = true;
+        } catch {
+          index.ftsAvailable = false;
+        }
+      } else {
+        lexicalSource = 'fts';
+        index.ftsAvailable = true;
+      }
+    }
+    if (index.ftsAvailable === false) {
+      // Fallback sem FTS5: índice lexical em memória.
+      const legacy = await this.legacyIndex(scopeKey, index);
+      chunksInScope = legacy.entries.length;
+      if (legacy.entries.length === 0) {
+        const totalMs = Date.now() - startedAll;
+        this.recordMetric({
+          at: Date.now(), scope: scopeKey, cacheHit: false, lexicalSource: 'legacy',
+          expansionMs, lexicalMs: Date.now() - lexicalStarted, semanticMs: 0, scoringMs: 0,
+          totalMs, candidates: 0, results: 0, chunksInScope,
+        });
+        return [];
+      }
+      const n = legacy.entries.length;
+      const dfOf = (term: string) => {
+        const set = new Set<number>();
+        for (const i of legacy.postings.get(term) ?? []) set.add(i);
+        for (const i of legacy.titlePostings.get(term) ?? []) set.add(i);
+        return set.size;
+      };
+      const idfOf = (term: string) => {
+        const d = dfOf(term);
+        return Math.log(1 + (n - d + 0.5) / (d + 0.5));
+      };
+      const missingCode = qTerms.some((t) => /\d/.test(t) && t.length >= 3 && t.length <= 5 && dfOf(t) === 0);
+      if (missingCode && qTerms.length <= 3) {
+        const totalMs = Date.now() - startedAll;
+        this.recordMetric({
+          at: Date.now(), scope: scopeKey, cacheHit: false, lexicalSource: 'legacy',
+          expansionMs, lexicalMs: Date.now() - lexicalStarted, semanticMs: 0, scoringMs: 0,
+          totalMs, candidates: 0, results: 0, chunksInScope,
+        });
+        return [];
+      }
+      const allTerms = [...qTerms, ...expansionTerms];
+      const k1 = 1.2;
+      const b = 0.75;
+      const candidateIdx = new Set<number>();
+      for (const term of allTerms) {
+        for (const i of legacy.postings.get(term) ?? []) candidateIdx.add(i);
+        for (const i of legacy.titlePostings.get(term) ?? []) candidateIdx.add(i);
+      }
+      const scored: { idx: number; score: number; sem: number }[] = [];
+      const sumIdf = qTerms.reduce((sum, t) => sum + idfOf(t), 0) || 1;
+      for (const idx of candidateIdx) {
+        const e = legacy.entries[idx];
+        let raw = 0;
+        let origMatched = 0;
+        let expMatched = 0;
+        for (const term of allTerms) {
+          const weight = qTerms.includes(term) ? 1 : 0.45;
+          const tf = e.counts.get(term) ?? 0;
+          const inTitle = e.titleTokens.has(term);
+          if (tf === 0 && !inTitle) continue;
+          if (weight === 1) origMatched++;
+          else expMatched++;
+          const idf = idfOf(term);
+          if (tf > 0) raw += weight * idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + (b * e.tokenCount) / legacy.avgLen)));
+          if (inTitle) raw += weight * idf * 0.9;
+        }
+        if (origMatched === 0 && expMatched === 0) continue;
+        const coverage = origMatched / qTerms.length;
+        if (origMatched > 0 && coverage < 0.34 && qTerms.length > 2 && origMatched + expMatched < 3) continue;
+        if (normalizedQuery.length >= 5 && e.normalizedContent.includes(normalizedQuery)) raw += sumIdf * 0.5;
+        raw *= 0.35 + 0.65 * Math.max(coverage, expMatched > 0 ? 0.4 : 0);
+        scored.push({ idx, score: raw, sem: 0 });
+      }
+      scored.sort((a, b2) => b2.score - a.score);
+      lexicalRows = scored.slice(0, FTS_CANDIDATES).map((s) => ({ chunkId: legacy.entries[s.idx].chunkId, lex: s.score }));
+      lexicalSource = 'legacy';
+    }
+    const lexicalMs = Date.now() - lexicalStarted;
+
+    // Verificacao de codigo/numero ausente (ex.: "rejeicao 522") também no FTS5.
+    if (lexicalSource === 'fts') {
+      const codeTerm = qTerms.find((t) => /\d/.test(t) && t.length >= 3 && t.length <= 5);
+      if (codeTerm && qTerms.length <= 3) {
+        const count = await this.ftsTermCount(scopeKey, codeTerm);
+        if (count === 0) {
+          const totalMs = Date.now() - startedAll;
+          this.recordMetric({
+            at: Date.now(), scope: scopeKey, cacheHit: false, lexicalSource,
+            expansionMs, lexicalMs, semanticMs: 0, scoringMs: 0, totalMs, candidates: 0, results: 0, chunksInScope,
+          });
+          return [];
         }
       }
     }
-    if (candidateSet.size === 0) {
+
+    // Semântica: usa cache de vetores por escopo/versão/modelo (não recarrega por pergunta).
+    const semanticStarted = Date.now();
+    const candidateMap = new Map<string, { lex: number; sem: number }>();
+    for (const row of lexicalRows) {
+      candidateMap.set(row.chunkId, { lex: row.lex, sem: 0 });
+    }
+    let semanticHits = 0;
+    if (embedModel) {
+      const qEmb = await this.getQueryEmbedding(normalizedQuery, embedModel);
+      if (qEmb) {
+        const semantic = await this.semanticVectors(scopeKey, index, embedModel);
+        if (semantic && semantic.vectors.length > 0) {
+          const hits: { chunkId: string; sim: number }[] = [];
+          for (let i = 0; i < semantic.vectors.length; i++) {
+            const sim = cosine(qEmb, semantic.vectors[i]);
+            if (sim >= SEMANTIC_MIN) {
+              hits.push({ chunkId: semantic.chunkIds[i], sim });
+            }
+          }
+          hits.sort((a, b) => b.sim - a.sim);
+          for (const hit of hits.slice(0, SEMANTIC_CANDIDATES)) {
+            const current = candidateMap.get(hit.chunkId);
+            if (current) {
+              current.sem = Math.max(current.sem, hit.sim);
+            } else {
+              candidateMap.set(hit.chunkId, { lex: 0, sem: hit.sim });
+            }
+            semanticHits++;
+          }
+        }
+      }
+    }
+    const semanticMs = Date.now() - semanticStarted;
+
+    if (candidateMap.size === 0) {
+      const totalMs = Date.now() - startedAll;
+      this.queryCache.set(cacheKey, { at: Date.now(), results: [], version: this.indexVersion });
+      this.recordMetric({
+        at: Date.now(), scope: scopeKey, cacheHit: false, lexicalSource,
+        expansionMs, lexicalMs, semanticMs, scoringMs: 0, totalMs, candidates: 0, results: 0, chunksInScope,
+      });
       return [];
     }
 
-    const termWeights = new Map<string, number>();
-    for (const t of qTerms) termWeights.set(t, 1);
-    for (const t of expansionTerms) termWeights.set(t, 0.45);
-    const allTerms = Array.from(termWeights.keys());
-    const sumIdf = qTerms.reduce((sum, t) => sum + idfOf(t), 0) || 1;
-    const k1 = 1.2;
-    const b = 0.75;
-
-    const scored: { idx: number; raw: number; coverage: number; semantic: number }[] = [];
-    for (const idx of candidateSet) {
-      const e = index.entries[idx];
-      let raw = 0;
+    // Carrega apenas os chunks candidatos (não a base inteira).
+    const scoringStarted = Date.now();
+    const ids = Array.from(candidateMap.keys()).slice(0, CANDIDATE_FETCH_LIMIT);
+    const chunks = await this.prisma.chunk.findMany({
+      where: { id: { in: ids } },
+      include: { document: { select: { title: true, source: true, type: true, orgId: true, status: true } } },
+    });
+    const lexicalMax = lexicalRows.reduce((max, r) => Math.max(max, r.lex), 0) || 1;
+    const queryTokenSet = new Set(qTerms);
+    const expansionTokenSet = new Set(expansionTerms);
+    const scored: { result: SearchResult; raw: number }[] = [];
+    for (const c of chunks) {
+      const doc = c.document;
+      if (doc.status !== 'ready') continue;
+      if (scopeKey.startsWith('org:')) {
+        const orgId = scopeKey.slice(4);
+        if (doc.orgId && doc.orgId !== orgId) continue;
+      } else if (doc.orgId) {
+        continue;
+      }
+      const candidate = candidateMap.get(c.id);
+      if (!candidate) continue;
+      const contentTokens = new Set(tokenize(c.content));
+      const heading = c.content.match(/^##\s+(.+)/)?.[1] ?? '';
+      const titleTokens = new Set([...tokenize(doc.title, false), ...tokenize(heading, false)]);
       let origMatched = 0;
       let expMatched = 0;
-      for (const term of allTerms) {
-        const weight = termWeights.get(term) ?? 1;
-        const tf = e.counts.get(term) ?? 0;
-        const inTitle = e.titleTokens.has(term);
-        if (tf === 0 && !inTitle) continue;
-        if (weight === 1) origMatched++;
-        else expMatched++;
-        const idf = idfOf(term);
-        if (tf > 0) {
-          raw += weight * idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + (b * e.tokenCount) / index.avgLen)));
-        }
-        if (inTitle) {
-          raw += weight * idf * 0.9;
-        }
+      let titleMatched = 0;
+      for (const term of queryTokenSet) {
+        if (contentTokens.has(term) || titleTokens.has(term)) origMatched++;
+        if (titleTokens.has(term)) titleMatched++;
       }
-      if (origMatched === 0 && expMatched === 0) continue;
-      const coverage = origMatched / qTerms.length;
+      for (const term of expansionTokenSet) {
+        if (contentTokens.has(term) || titleTokens.has(term)) expMatched++;
+      }
+      const coverage = qTerms.length > 0 ? origMatched / qTerms.length : 0;
+      const semantic = candidate.sem;
+      if (origMatched === 0 && expMatched === 0 && semantic < SEMANTIC_MIN) continue;
       if (
         origMatched > 0 &&
         coverage < 0.34 &&
         qTerms.length > 2 &&
-        origMatched + expMatched < 3
+        origMatched + expMatched < 3 &&
+        semantic < 0.7
       ) {
         continue;
       }
-      if (normalizedQuery.length >= 5 && e.normalizedContent.includes(normalizedQuery)) {
-        raw += sumIdf * 0.5;
+      const lexNorm = lexicalSource !== 'none' && candidate.lex > 0 ? candidate.lex / lexicalMax : 0;
+      const normalizedContent = normalize(c.content);
+      const phraseBoost = normalizedQuery.length >= 5 && normalizedContent.includes(normalizedQuery) ? 0.25 : 0;
+      const titleBoost = qTerms.length > 0 ? 0.15 * (titleMatched / qTerms.length) : 0;
+      const expBoost = expMatched > 0 ? 0.12 : 0;
+      let raw = 0.5 * lexNorm + 0.3 * semantic + 0.28 * coverage + expBoost + phraseBoost + titleBoost;
+      if (lexicalSource === 'none' && semantic >= SEMANTIC_MIN) {
+        raw = 0.6 * semantic + 0.28 * coverage + titleBoost;
       }
-      const semantic = semanticHits.get(idx) ?? 0;
-      if (semantic > 0) {
-        raw += semantic * sumIdf * 0.6;
-      }
-      raw *= 0.35 + 0.65 * Math.max(coverage, expMatched > 0 ? 0.4 : 0);
-      scored.push({ idx, raw, coverage, semantic });
+      if (raw <= 0) continue;
+      scored.push({
+        result: {
+          chunkId: c.id,
+          content: c.content,
+          score: raw,
+          documentTitle: doc.title,
+          source: doc.source,
+          documentType: doc.type,
+          kind: 'base' as const,
+        },
+        raw,
+      });
     }
 
-    if (scored.length === 0) {
-      return [];
+    // Deduplicação por conteúdo normalizado (mantém o melhor score).
+    scored.sort((a, b) => b.raw - a.raw);
+    const maxRaw = scored[0]?.raw || 1;
+    const seenContent = new Set<string>();
+    const results: SearchResult[] = [];
+    for (const item of scored) {
+      const key = normalize(item.result.content).slice(0, 140);
+      if (key && seenContent.has(key)) continue;
+      seenContent.add(key);
+      results.push({ ...item.result, score: Math.max(0.01, Math.min(1, item.raw / maxRaw)) });
+      if (results.length >= Math.max(1, Math.min(topK, 20))) break;
     }
-    scored.sort((a, b2) => b2.raw - a.raw);
-    const maxRaw = scored[0].raw || 1;
-    return scored.slice(0, topK).map((s) => {
-      const e = index.entries[s.idx];
-      return {
-        chunkId: e.chunkId,
-        content: e.content,
-        score: Math.max(0.01, Math.min(1, s.raw / maxRaw)),
-        documentTitle: e.documentTitle,
-        source: e.source,
-        documentType: e.documentType,
-        kind: 'base' as const,
-      };
+    const scoringMs = Date.now() - scoringStarted;
+
+    if (this.queryCache.size >= QUERY_CACHE_MAX) {
+      const first = this.queryCache.keys().next().value;
+      if (first !== undefined) this.queryCache.delete(first);
+    }
+    this.queryCache.set(cacheKey, { at: Date.now(), results: results.map((r) => ({ ...r })), version: this.indexVersion });
+
+    const totalMs = Date.now() - startedAll;
+    this.recordMetric({
+      at: Date.now(),
+      scope: scopeKey,
+      cacheHit: false,
+      lexicalSource,
+      expansionMs,
+      lexicalMs,
+      semanticMs,
+      scoringMs,
+      totalMs,
+      candidates: chunks.length,
+      results: results.length,
+      chunksInScope,
     });
+    return results;
+  }
+
+  private recordMetric(metric: SearchMetrics): void {
+    this.recentMetrics.push(metric);
+    if (this.recentMetrics.length > 200) this.recentMetrics.shift();
+  }
+
+  /** Métricas recentes por etapa (para diagnóstico/benchmark na aplicação). */
+  getMetrics() {
+    const recent = [...this.recentMetrics];
+    const totals = recent.map((m) => m.totalMs);
+    const lexical = recent.map((m) => m.lexicalMs);
+    return {
+      count: recent.length,
+      cacheHits: recent.filter((m) => m.cacheHit).length,
+      totalMs: { p50: percentile(totals, 50), p95: percentile(totals, 95), p99: percentile(totals, 99) },
+      lexicalMs: { p50: percentile(lexical, 50), p95: percentile(lexical, 95), p99: percentile(lexical, 99) },
+      recent: recent.slice(-50),
+    };
+  }
+
+  getCacheStats() {
+    return {
+      indexEntries: this.indexCache.size,
+      queryEntries: this.queryCache.size,
+      version: this.indexVersion,
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -885,7 +1302,7 @@ export class RagService {
     let withEmbedding = 0;
     let withoutEmbedding = 0;
     let inconsistent = 0;
-    const current = this.embedModel();
+    const current = await this.resolveEmbedModel();
     for (const c of chunks) {
       if (c.embedding) {
         withEmbedding++;
@@ -916,7 +1333,7 @@ export class RagService {
     updated: number;
     failed: number;
   }> {
-    const model = this.embedModel();
+    const model = await this.resolveEmbedModel();
     if (!model) {
       return { ok: false, model: null, total: 0, updated: 0, failed: 0 };
     }
@@ -926,11 +1343,10 @@ export class RagService {
     let updated = 0;
     let failed = 0;
     for (const c of chunks) {
-      const upToDate =
-        !!c.embedding && c.embeddingModel === model && !!c.embeddingDim;
+      const upToDate = !!c.embedding && c.embeddingModel === model && !!c.embeddingDim;
       if (upToDate && (!options?.onlyMissing || c.embedding)) continue;
       if (options?.onlyMissing && c.embedding) continue;
-      const emb = await this.embed(c.content);
+      const emb = await this.embed(c.content, model);
       if (!emb) {
         failed++;
         continue;

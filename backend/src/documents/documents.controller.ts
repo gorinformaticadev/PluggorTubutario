@@ -123,6 +123,16 @@ export class DocumentsController {
     return this.rag.embeddingStats();
   }
 
+  @Get('rag/diagnostics')
+  @Roles('SUPER_ADMIN')
+  async ragDiagnostics() {
+    const [embeddings, metrics] = await Promise.all([
+      this.rag.embeddingStats(),
+      Promise.resolve(this.rag.getMetrics()),
+    ]);
+    return { embeddings, metrics, cache: this.rag.getCacheStats() };
+  }
+
   @Get(':id')
   async get(@Param('id') id: string, @Req() req: any) {
     const doc = await this.prisma.document.findUnique({

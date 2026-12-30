@@ -121,7 +121,8 @@ export class ChatController {
     effectiveOrgId: string | null,
   ): Promise<{ context: SearchResult[]; webResults: SearchResult[]; mode: AnswerMode }> {
     const orgIds = effectiveOrgId ? [effectiveOrgId] : [];
-    const context = await this.rag.search(safeMessage, 2, history, {
+    // Seleção variável: usa o limite padrão do RAG (RAG_TOP_K) e o orçamento de contexto.
+    const context = await this.rag.search(safeMessage, undefined, history, {
       orgIds,
       orgId: effectiveOrgId ?? undefined,
     });
@@ -293,7 +294,8 @@ export class ChatController {
         else if (mode === 'web') messages = this.rag.buildWebMessages(safeMessage, webResults, history);
         else if (mode === 'general') messages = this.rag.buildGeneralMessages(safeMessage, history);
         if (messages) {
-          for await (const token of this.rag.streamReply(messages)) {
+          const purpose = mode === 'base' ? 'chat_base' : mode === 'web' ? 'chat_web' : 'chat_general';
+          for await (const token of this.rag.streamReply(messages, purpose)) {
             rawReply += token;
             writeEvent('token', { token: this.privacy.mask(token).masked });
           }
