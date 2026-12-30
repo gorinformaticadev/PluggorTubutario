@@ -17,9 +17,6 @@ class FiscalEvidenceDto {
   orgId?: string;
 }
 
-/** Read-only evidence endpoint. Web research is intentionally not exposed until
- * redaction and provenance policies are validated end-to-end.
- */
 @Controller('fiscal/evidence')
 @UseGuards(AuthGuard)
 export class FiscalEvidenceController {
@@ -31,15 +28,14 @@ export class FiscalEvidenceController {
     const userId = String(req.user?.id ?? '');
     if (!userId) throw new UnauthorizedException('Não autenticado.');
     const question = this.privacy.mask(dto.question).masked;
+    // Public web query remains disabled in this endpoint until end-to-end redaction is verified.
     const result = await this.investigation.investigate({ userId, orgId: dto.orgId, question });
-    return {
-      ...result,
-      base: result.base.map((item) => ({
-        ...item,
-        content: this.privacy.mask(item.content).masked,
-        documentTitle: this.privacy.mask(item.documentTitle).masked,
-        source: item.source ? this.privacy.mask(item.source).masked : null,
-      })),
-    };
+    const maskEvidence = (item: (typeof result.base)[number]) => ({
+      ...item,
+      content: this.privacy.mask(item.content).masked,
+      documentTitle: this.privacy.mask(item.documentTitle).masked,
+      source: item.source ? this.privacy.mask(item.source).masked : null,
+    });
+    return { ...result, base: result.base.map(maskEvidence), web: result.web.map(maskEvidence) };
   }
 }
