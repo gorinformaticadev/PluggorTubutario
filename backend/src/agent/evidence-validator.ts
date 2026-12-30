@@ -1,7 +1,4 @@
-/* Deterministic citation validation for future fiscal-agent responses.
- * This module does not assess the legal correctness of a cited statement.
- * It must be used before an answer is presented as verified.
- */
+/* Structural citation validation; this does not prove legal correctness. */
 export interface EvidenceSource {
   id: string;
   title: string;
@@ -16,13 +13,15 @@ export interface EvidenceCheck {
   unknownIds: string[];
   missingReferences: boolean;
   outsideValidity: string[];
+  missingValidity: string[];
 }
 
-/** Validate citation identifiers and source validity against an explicit ISO date.
- * Dates must be YYYY-MM-DD; malformed dates fail closed.
- * A source without validity metadata is not treated as proof of current law.
- */
-export function validateEvidence(answer: string, sources: readonly EvidenceSource[], asOf: string): EvidenceCheck {
+export interface EvidencePolicy {
+  /** For legal conclusions, reject references without a known validity boundary. */
+  requireValidityMetadata?: boolean;
+}
+
+export function validateEvidence(answer: string, sources: readonly EvidenceSource[], asOf: string, policy: EvidencePolicy = {}): EvidenceCheck {
   const isDate = (s: string): boolean => /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`)) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s;
   if (!isDate(asOf)) throw new Error('asOf must be a valid ISO calendar date (YYYY-MM-DD)');
   const known = new Map(sources.map((s) => [s.id, s]));
@@ -34,7 +33,13 @@ export function validateEvidence(answer: string, sources: readonly EvidenceSourc
     return (source.validFrom != null && (!isDate(source.validFrom) || asOf < source.validFrom)) ||
       (source.validUntil != null && (!isDate(source.validUntil) || asOf > source.validUntil));
   });
+  const missingValidity = policy.requireValidityMetadata ? referencedIds.filter((id) => {
+    const source = known.get(id);
+    return !!source && source.validFrom == null && source.validUntil == null;
+  }) : [];
   const missingReferences = referencedIds.length === 0;
-  return { valid: !missingReferences && unknownIds.length === 0 && outsideValidity.length === 0,
-    referencedIds, unknownIds, missingReferences, outsideValidity };
+  return {
+    valid: !missingReferences && unknownIds.length === 0 && outsideValidity.length === 0 && missingValidity.length === 0,
+    referencedIds, unknownIds, missingReferences, outsideValidity, missingValidity,
+  };
 }
