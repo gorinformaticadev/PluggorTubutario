@@ -175,6 +175,7 @@ export default function AiIntegrationsManager() {
   const [modelProviderId, setModelProviderId] = useState('');
   const [modelName, setModelName] = useState('');
   const [modelKind, setModelKind] = useState('chat');
+  const [modelsExpanded, setModelsExpanded] = useState<Record<string, boolean>>({});
 
   // Rascunho das ferramentas
   const [toolDrafts, setToolDrafts] = useState<Record<string, ToolConfig>>({});
@@ -349,6 +350,7 @@ export default function AiIntegrationsManager() {
         method: 'POST',
         body: JSON.stringify({}),
       });
+      setModelsExpanded((prev) => ({ ...prev, [provider.id]: true }));
       return `${res.models.length} modelo(s) sincronizado(s) de ${provider.name}.`;
     });
   }
@@ -417,6 +419,10 @@ export default function AiIntegrationsManager() {
   function modelsFor(providerId: string | null | undefined): AiModel[] {
     if (!providerId) return [];
     return providers.find((p) => p.id === providerId)?.models ?? [];
+  }
+
+  function toggleModels(providerId: string) {
+    setModelsExpanded((prev) => ({ ...prev, [providerId]: !prev[providerId] }));
   }
 
   return (
@@ -580,15 +586,31 @@ export default function AiIntegrationsManager() {
                         {provider.models.length === 0 ? (
                           <span className="hint">Nenhum modelo</span>
                         ) : (
-                          provider.models.map((model) => (
-                            <span key={model.id} className="tag">
-                              {model.name} ({model.kind === 'embedding' ? 'embedding' : 'chat'})
-                              {model.manual ? ' · manual' : ''}{' '}
-                              <button type="button" className="btn btn-small btn-ghost" disabled={busy === provider.id} onClick={() => void removeModel(provider, model)} aria-label={`Remover modelo ${model.name}`}>
-                                ×
-                              </button>
-                            </span>
-                          ))
+                          <div className="model-cell">
+                            <button
+                              type="button"
+                              className="btn btn-small btn-ghost"
+                              onClick={() => toggleModels(provider.id)}
+                              aria-expanded={!!modelsExpanded[provider.id]}
+                            >
+                              {modelsExpanded[provider.id]
+                                ? 'Ocultar modelos'
+                                : `Mostrar modelos (${provider.models.length})`}
+                            </button>
+                            {modelsExpanded[provider.id] ? (
+                              <div className="model-list">
+                                {provider.models.map((model) => (
+                                  <span key={model.id} className="tag">
+                                    {model.name} ({model.kind === 'embedding' ? 'embedding' : 'chat'})
+                                    {model.manual ? ' · manual' : ''}{' '}
+                                    <button type="button" className="btn btn-small btn-ghost" disabled={busy === provider.id} onClick={() => void removeModel(provider, model)} aria-label={`Remover modelo ${model.name}`}>
+                                      ×
+                                    </button>
+                                  </span>
+                                ))}
+                              </div>
+                            ) : null}
+                          </div>
                         )}
                         {modelProviderId === provider.id ? (
                           <div className="inline-edit">
