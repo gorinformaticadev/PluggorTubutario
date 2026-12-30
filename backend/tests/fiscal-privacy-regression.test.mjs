@@ -18,7 +18,7 @@ test('does not mask partial 44-digit substrings of longer numbers', () => {
 });
 
 test('masks future web evidence as well as internal evidence', async () => {
-  const entry = { chunkId: 'w1', content: key, documentTitle: `Nota ${key}`, source: `https://<scrubbed-url-domain>/$%7Bkey%7D%60, score: 1, documentType: 'web' };
+  const entry = { chunkId: 'w1', content: key, documentTitle: `Nota ${key}`, source: `https://<scrubbed-url-domain>/$%7Bkey%7D%60`, score: 1, documentType: 'web' };
   const controller = new FiscalEvidenceController({ investigate: async () => ({ base: [entry], web: [entry], searchedWeb: true, evidenceAvailable: true }) }, privacy);
   const result = await controller.search({ question: 'IBS' }, { user: { id: 'u' } });
   assert.ok(!JSON.stringify(result).includes(key));
