@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [audit/tributai, main]
+  pull_request:
+    branches: [audit/tributai, main]
+
+jobs:
+  backend:
+    name: Backend (Prisma, TypeScript, testes SQLite)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npx prisma generate
+      - name: Gerar cliente Prisma PostgreSQL (para testes do seletor)
+        run: npx prisma generate --schema prisma/postgresql/schema.prisma
+      - run: npm run build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+      - run: npm test
+
+  backend-postgresql:
+    name: Backend (PostgreSQL 17, migrations e testes HTTP multi-instância)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: tributai_test
+          POSTGRES_PASSWORD: tributai_test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npm run build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+      - name: Gerar cliente Prisma PostgreSQL
+        run: npx prisma generate --schema prisma/postgresql/schema.prisma
+      - name: Criar banco exclusivo de testes PostgreSQL
+        env:
+          TRIBUTAI_PG_TEST: "1"
+          PG_TEST_ALLOWED_HOSTS: "127.0.0.1,localhost"
+          DATABASE_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/tributai_pg_test
+          PG_TEST_ADMIN_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/postgres
+        run: node scripts/pg-create-test-db.mjs
+      - name: Aplicar migrations PostgreSQL em banco vazio
+        env:
+          DATABASE_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/tributai_pg_test
+        run: npx prisma migrate deploy --schema prisma/postgresql/schema.prisma
+      - name: Verificar migrations PostgreSQL sem pendências
+        env:
+          DATABASE_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/tributai_pg_test
+        run: npx prisma migrate status --schema prisma/postgresql/schema.prisma
+      - name: Executar 20 testes PostgreSQL (falhar se ignorados)
+        env:
+          TRIBUTAI_PG_TEST: "1"
+          PG_TEST_ALLOWED_HOSTS: "127.0.0.1,localhost"
+          DATABASE_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/tributai_pg_test
+          PG_TEST_ADMIN_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/postgres
+        run: node scripts/run-pg-tests.mjs
+      - name: Executar homologação HTTP multi-instância PostgreSQL 17 (25 testes, inclui SIGKILL)
+        env:
+          TRIBUTAI_PG_TEST: "1"
+          PG_TEST_ALLOWED_HOSTS: "127.0.0.1,localhost"
+          DATABASE_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/tributai_pg_test
+          PG_TEST_ADMIN_URL: postgresql://tributai_test:tributai_test@127.0.0.1:5432/postgres
+        run: node scripts/run-pg-http-tests.mjs
+  frontend:
+    name: Frontend (build Next.js)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build

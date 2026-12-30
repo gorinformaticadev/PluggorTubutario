@@ -43,8 +43,10 @@ const PATTERNS: { type: string; regex: RegExp; mask: (m: string) => string }[] =
 export class PrivacyService {
   /** Detecta e retorna as ocorrências sensíveis em um texto. */
   detect(text: string): PrivacyMatch[] {
+    if (typeof text !== 'string' || !text) return [];
     const matches: PrivacyMatch[] = [];
     for (const p of PATTERNS) {
+      p.regex.lastIndex = 0;
       const found = text.match(p.regex);
       if (found) {
         for (const f of found) {
@@ -57,9 +59,11 @@ export class PrivacyService {
 
   /** Mascara dados sensíveis no texto, retornando o texto seguro. */
   mask(text: string): { masked: string; matches: PrivacyMatch[] } {
+    if (typeof text !== 'string' || !text) return { masked: text, matches: [] };
     const matches = this.detect(text);
     let masked = text;
     for (const p of PATTERNS) {
+      p.regex.lastIndex = 0;
       masked = masked.replace(p.regex, (m) => p.mask(m));
     }
     return { masked, matches };
@@ -67,6 +71,10 @@ export class PrivacyService {
 
   /** Verifica se o texto contém dados sensíveis. */
   hasSensitive(text: string): boolean {
-    return PATTERNS.some((p) => p.regex.test(text));
+    if (typeof text !== 'string' || !text) return false;
+    return PATTERNS.some((p) => {
+      p.regex.lastIndex = 0;
+      return p.regex.test(text);
+    });
   }
 }

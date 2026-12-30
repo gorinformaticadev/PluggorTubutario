@@ -17,8 +17,13 @@ server {
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header Connection "";
         proxy_connect_timeout 10s;
         proxy_read_timeout 300s;
+        # Transmissão progressiva (SSE) do chat sem buffer do Nginx.
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
     }
 
     location / {

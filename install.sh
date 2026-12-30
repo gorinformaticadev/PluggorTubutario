@@ -14,6 +14,7 @@
 #   --clean                       Ignora restauração automática e faz instalação limpa
 #   --yes, -y                     Não pergunta nada (confirmações automáticas)
 #   --model NOME                  Modelo do Ollama a usar (padrão: qwen2.5:3b)
+#   --embed-model NOME            Modelo de embeddings (padrão: nomic-embed-text)
 #   --skip-model                  Não baixa modelo do Ollama
 #   --domain HOST                 Domínio público para o Nginx/HTTPS
 #   --email EMAIL                 E-mail para o Let's Encrypt (Certbot)
@@ -49,7 +50,9 @@ OLLAMA_URL="http://$OLLAMA_HOST"
 # Em WSL2 mirrored o acesso externo e publicado pelo Windows (portproxy -> 127.0.0.1:8080),
 # entao o Nginx local usa a porta 8080 para nao conflitar com o portproxy na porta 80.
 NGINX_PORT="${TRIBUTAI_NGINX_PORT:-80}"
-if [ "$WSL_MIRRORED" = "1" ] && [ -z "${TRIBUTAI_NGINX_PORT:-}" ]; then NGINX_PORT="8080"; fi
+NGINX_PORT_EXPLICIT=0
+if [ -n "${TRIBUTAI_NGINX_PORT:-}" ]; then NGINX_PORT_EXPLICIT=1; fi
+if [ "$WSL_MIRRORED" = "1" ] && [ -z "${TRIBUTAI_NGINX_PORT:-}" ]; then NGINX_PORT="8080"; NGINX_PORT_EXPLICIT=1; fi
 NGINX_URL="http://127.0.0.1:$NGINX_PORT"
 # Alvo usado nos testes do Nginx (muda para HTTPS com --resolve quando o Certbot esta ativo).
 NGINX_TEST_URL="$NGINX_URL"
@@ -68,6 +71,8 @@ DOMAIN=""
 EMAIL=""
 MODEL="${TRIBUTAI_MODEL:-qwen2.5:3b}"
 MODEL_EXPLICIT=0
+EMBED_MODEL="${TRIBUTAI_EMBED_MODEL:-nomic-embed-text}"
+EMBED_MODEL_EXPLICIT=0
 SKIP_MODEL=0
 ASSUME_YES=0
 PURGE=0
@@ -174,7 +179,8 @@ Opções:
   --clean                Ignora restauração automática; força instalação limpa
   --yes, -y              Não solicita confirmações
   --model NOME           Modelo do Ollama (padrão: qwen2.5:3b)
-  --skip-model           Não baixa modelo do Ollama
+  --embed-model NOME     Modelo de embeddings (padrão: nomic-embed-text; vazio desativa)
+  --skip-model           Não baixa modelos do Ollama
   --domain HOST          Domínio público para Nginx/HTTPS
   --email EMAIL          E-mail para o Let's Encrypt
   --admin-phone TELEFONE Telefone do SUPER_ADMIN inicial (padrão: 5500000000000)
@@ -211,6 +217,10 @@ parse_args() {
         [ $# -ge 2 ] || die "--model requer um nome."
         MODEL="$2"; MODEL_EXPLICIT=1; shift 2
         ;;
+      --embed-model)
+        [ $# -ge 2 ] || die "--embed-model requer um nome (use vazio para desativar)."
+        EMBED_MODEL="$2"; EMBED_MODEL_EXPLICIT=1; shift 2
+        ;;
       --domain)
         [ $# -ge 2 ] || die "--domain requer um valor."
         DOMAIN="$2"; shift 2
@@ -222,6 +232,10 @@ parse_args() {
       --admin-phone)
         [ $# -ge 2 ] || die "--admin-phone requer um valor."
         ADMIN_PHONE="$2"; shift 2
+        ;;
+      --nginx-port)
+        [ $# -ge 2 ] || die "--nginx-port requer um valor."
+        NGINX_PORT="$2"; NGINX_PORT_EXPLICIT=1; shift 2
         ;;
       --version) echo "TributAI install.sh versão $VERSION"; exit 0 ;;
       --help|-h) usage; exit 0 ;;
@@ -693,8 +707,47 @@ ensure_ollama() {
     nologin="$(command -v nologin || true)"
     [ -n "$nologin" ] || nologin="/usr/sbin/nologin"
     useradd --system --user-group --home-dir /usr/share/ollama --shell "$nologin" ollama || true
+    mkdir -p /usr/share/ollama
+    chown -R ollama:ollama /usr/share/ollama 2>/dev/null || true
   fi
 
+  if ! systemctl cat ollama.service >/dev/null 2>&1; then
+    # Coexistência: Ollama pode estar instalado (binário) sem serviço systemd.
+    # Cria o serviço systemd mínimo para o binário existente.
+    log "Serviço systemd do Ollama ausente; criando unit para o binário existente..."
+    local ollama_bin
+    ollama_bin="$(command -v ollama)"
+    if ! id -u ollama >/dev/null 2>&1; then
+      local nologin
+      nologin="$(command -v nologin || true)"
+      [ -n "$nologin" ] || nologin="/usr/sbin/nologin"
+      useradd --system --user-group --home-dir /usr/share/ollama --shell "$nologin" ollama || true
+    mkdir -p /usr/share/ollama
+    chown -R ollama:ollama /usr/share/ollama 2>/dev/null || true
+    fi
+    mkdir -p /usr/share/ollama "$MODELS_DIR/ollama"
+    chown -R ollama:ollama /usr/share/ollama "$MODELS_DIR/ollama" 2>/dev/null || true
+    mkdir -p /etc/systemd/system/ollama.service.d
+    chown -R ollama:ollama "$MODELS_DIR/ollama" 2>/dev/null || true
+    cat > /etc/systemd/system/ollama.service <<EOF
+[Unit]
+Description=Ollama Service
+After=network-online.target
+
+[Service]
+ExecStart=$ollama_bin serve
+User=ollama
+Group=ollama
+Restart=always
+RestartSec=3
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="HOME=/usr/share/ollama"
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+  fi
   systemctl cat ollama.service >/dev/null 2>&1 || die "Serviço systemd do Ollama não encontrado após instalação."
 
   mkdir -p /etc/systemd/system/ollama.service.d "$MODELS_DIR/ollama"
@@ -702,10 +755,15 @@ ensure_ollama() {
 [Service]
 Environment="OLLAMA_MODELS=$MODELS_DIR/ollama"
 Environment="OLLAMA_HOST=$OLLAMA_HOST"
+Environment="OLLAMA_KEEP_ALIVE=24h"
+Environment="HOME=/usr/share/ollama"
 EOF
   chown -R ollama:ollama "$MODELS_DIR/ollama"
   chmod 750 "$MODELS_DIR/ollama"
 
+  # Garante o diretório home do usuário ollama (coexistência com instalações prévias).
+  mkdir -p /usr/share/ollama
+  chown -R ollama:ollama /usr/share/ollama 2>/dev/null || true
   systemctl daemon-reload
   systemctl enable ollama >/dev/null 2>&1 || true
   systemctl restart ollama
@@ -735,14 +793,40 @@ ensure_model() {
   log "Modelo instalado: $MODEL"
 }
 
+ensure_embed_model() {
+  [ -n "$EMBED_MODEL" ] || return 0
+  [ "$EMBED_MODEL" = "$MODEL" ] && return 0
+  if ollama show "$EMBED_MODEL" >/dev/null 2>&1; then
+    log "Modelo de embeddings já instalado: $EMBED_MODEL"
+    return 0
+  fi
+  if [ "$SKIP_MODEL" = "1" ]; then
+    warn "Modelo de embeddings $EMBED_MODEL não instalado (--skip-model)."
+    return 0
+  fi
+  log "Baixando modelo de embeddings $EMBED_MODEL (pode demorar alguns minutos)..."
+  if ! ollama pull "$EMBED_MODEL" >> "$LOG_FILE" 2>&1; then
+    tail -n 20 "$LOG_FILE" >&2 || true
+    warn "Falha ao baixar o modelo de embeddings $EMBED_MODEL; busca lexical continuará ativa."
+    return 0
+  fi
+  if ollama show "$EMBED_MODEL" >/dev/null 2>&1; then
+    log "Modelo de embeddings instalado: $EMBED_MODEL"
+  fi
+  return 0
+}
+
 # -----------------------------------------------------------------------------
 # Configuração e deploy
 # -----------------------------------------------------------------------------
 ensure_config() {
   local be="$CONFIG_DIR/backend.env" fe="$CONFIG_DIR/frontend.env"
   if [ ! -f "$be" ]; then
-    local jwt
+    local jwt deletion_hmac_key deletion_encryption_key ai_credentials_key
     jwt="$(openssl rand -hex 32)"
+    deletion_hmac_key="$(openssl rand -hex 32)"
+    deletion_encryption_key="$(openssl rand -hex 32)"
+    ai_credentials_key="$(openssl rand -hex 32)"
     cat > "$be" <<EOF
 NODE_ENV=production
 HOST=127.0.0.1
@@ -750,7 +834,12 @@ PORT=3001
 DATABASE_URL="$DB_URL"
 OLLAMA_URL=$OLLAMA_URL
 OLLAMA_MODEL=$MODEL
+OLLAMA_EMBED_MODEL=$EMBED_MODEL
+WEB_SEARCH_ENABLED=true
 JWT_SECRET=$jwt
+DELETION_HMAC_KEY=$deletion_hmac_key
+DELETION_ENCRYPTION_KEY=$deletion_encryption_key
+AI_CREDENTIALS_KEY=$ai_credentials_key
 TRIBUTAI_VERSION=$VERSION
 TZ=America/Sao_Paulo
 EOF
@@ -759,6 +848,25 @@ EOF
     set_env_var "$be" TRIBUTAI_VERSION "$VERSION"
     set_env_var "$be" OLLAMA_URL "$OLLAMA_URL"
     if [ "$MODEL_EXPLICIT" = "1" ]; then set_env_var "$be" OLLAMA_MODEL "$MODEL"; fi
+    if [ "$EMBED_MODEL_EXPLICIT" = "1" ]; then
+      set_env_var "$be" OLLAMA_EMBED_MODEL "$EMBED_MODEL"
+    elif ! grep -q '^OLLAMA_EMBED_MODEL=' "$be"; then
+      set_env_var "$be" OLLAMA_EMBED_MODEL "$EMBED_MODEL"
+    fi
+    if ! grep -q '^WEB_SEARCH_ENABLED=' "$be"; then
+      set_env_var "$be" WEB_SEARCH_ENABLED "true"
+    fi
+    # Garante chaves de deleção em instalações prévias (mínimo 32 caracteres).
+    if ! grep -q '^DELETION_HMAC_KEY=' "$be"; then
+      set_env_var "$be" DELETION_HMAC_KEY "$(openssl rand -hex 32)"
+    fi
+    if ! grep -q '^DELETION_ENCRYPTION_KEY=' "$be"; then
+      set_env_var "$be" DELETION_ENCRYPTION_KEY "$(openssl rand -hex 32)"
+    fi
+    # Chave de criptografia das API Keys da central de IA (AES-256-GCM).
+    if ! grep -q '^AI_CREDENTIALS_KEY=' "$be"; then
+      set_env_var "$be" AI_CREDENTIALS_KEY "$(openssl rand -hex 32)"
+    fi
   fi
   if [ ! -f "$fe" ]; then
     cat > "$fe" <<EOF
@@ -962,24 +1070,29 @@ configure_nginx() {
   local avail="/etc/nginx/sites-available/tributai.conf"
   local enabled="/etc/nginx/sites-enabled/tributai.conf"
 
+  # Coexistência com outros sistemas: só desativa o site padrão do Debian se ele for
+  # realmente o padrão e não houver outros sites habilitados além do próprio TributAI.
+  local other_sites
+  other_sites="$(find /etc/nginx/sites-enabled -maxdepth 1 -type l ! -name 'tributai.conf' -print 2>/dev/null | wc -l)"
   if [ -L /etc/nginx/sites-enabled/default ] && [ -f /etc/nginx/sites-available/default ] && grep -qE 'root[[:space:]]+/var/www/html|index\.nginx-debian|Welcome to nginx' /etc/nginx/sites-available/default 2>/dev/null; then
-    rm -f /etc/nginx/sites-enabled/default
-    DISABLED_DEFAULT_SITE="true"
-    log "Site padrão do Nginx desativado (symlink preservado em sites-available/default)."
+    if [ "$other_sites" -eq 0 ]; then
+      rm -f /etc/nginx/sites-enabled/default
+      DISABLED_DEFAULT_SITE="true"
+      log "Site padrão do Nginx desativado (symlink preservado em sites-available/default)."
+    else
+      log "Site padrão do Nginx mantido: outros sistemas estão habilitados no Nginx."
+    fi
   fi
 
   local default_flag="" other_defaults
   other_defaults="$(grep -Rls "default_server" /etc/nginx/sites-enabled /etc/nginx/conf.d 2>/dev/null | grep -v "tributai.conf" || true)"
-  if [ -z "$other_defaults" ]; then
+  # Não assume default_server se houver outros sites habilitados (coexistência).
+  if [ -z "$other_defaults" ] && [ "$other_sites" -eq 0 ]; then
     default_flag=" default_server"
   fi
 
   local server_name="${DOMAIN:-_}"
-  local listen_directive="listen 80"
-  if [ "$WSL_MIRRORED" = "1" ]; then
-    # WSL2 mirrored: o acesso externo e publicado pelo Windows (portproxy 10.0.0.188:80 -> 127.0.0.1:$NGINX_PORT).
-    listen_directive="listen $NGINX_PORT"
-  fi
+  local listen_directive="listen $NGINX_PORT"
   sed -e "s|@@SERVER_NAME@@|$server_name|g" \
       -e "s|@@LISTEN_DIRECTIVE@@|$listen_directive|g" \
       -e "s|@@DEFAULT_SERVER_FLAG@@|$default_flag|g" \
@@ -1031,7 +1144,7 @@ setup_https() {
     fi
   fi
   # Certificado já emitido: reaplica no Nginx regerado sem pedir novo certificado.
-  if [ -f "$cert" ] && certbot install --nginx -d "$DOMAIN" --redirect --non-interactive >> "$LOG_FILE" 2>&1; then
+  if [ -f "$cert" ] && certbot install --nginx --cert-name "$DOMAIN" --redirect --non-interactive >> "$LOG_FILE" 2>&1; then
     ok "HTTPS reaplicado para $DOMAIN (certificado existente)."
     return 0
   fi
@@ -1370,6 +1483,35 @@ print_summary() {
 # -----------------------------------------------------------------------------
 do_install_flow() {
   local flow_mode="$1" restore_manifest="" restore_stage="" rm
+
+  # Coexistência: se a porta 80 já estiver em uso por outros sistemas e o usuário
+  # não escolheu uma porta explicitamente, usa 8080 para não conflitar.
+  # Coexistência Ollama: se a porta padrão estiver em uso por outro processo, usa 11435.
+  if [ -z "${TRIBUTAI_OLLAMA_PORT:-}" ] && [ "$OLLAMA_PORT" = "11434" ]; then
+    if ss -ltn 2>/dev/null | grep -qE ':11434[[:space:]]' && ! pgrep -x ollama >/dev/null 2>&1; then
+      OLLAMA_PORT="11435"
+      export OLLAMA_HOST="127.0.0.1:$OLLAMA_PORT"
+      OLLAMA_URL="http://$OLLAMA_HOST"
+      log "Porta 11434 em uso por outro processo; Ollama usará a porta 11435."
+    fi
+  fi
+
+  if [ "$NGINX_PORT_EXPLICIT" = "0" ] && [ "$NGINX_PORT" = "80" ]; then
+    # Coexistência no mesmo Nginx: outros sites na porta 80 não são conflito, pois
+    # cada um usa o seu server_name. Só troca de porta se a 80 estiver ocupada por
+    # um processo que não seja o próprio Nginx.
+    local port80_owner port80_is_nginx=0
+    port80_owner="$(ss -ltnp 2>/dev/null | grep -E ':80[[:space:]]' || true)"
+    if printf '%s' "$port80_owner" | grep -qi 'nginx'; then port80_is_nginx=1; fi
+    if [ -n "$port80_owner" ] && [ "$port80_is_nginx" = "0" ] && ! pgrep -x nginx >/dev/null 2>&1; then
+      local others
+      others="$(find /etc/nginx/sites-enabled -maxdepth 1 -type l ! -name 'tributai.conf' 2>/dev/null | wc -l)"
+      if [ "$others" -gt 0 ]; then
+        NGINX_PORT="8080"
+        log "Porta 80 em uso por outro sistema; TributAI usará a porta 8080."
+      fi
+    fi
+  fi
   local active_model
 
   validate_environment
@@ -1415,15 +1557,23 @@ do_install_flow() {
     stop_services
   fi
 
-  if [ "$MODEL_EXPLICIT" = "0" ] && [ -f "$CONFIG_DIR/backend.env" ]; then
-    active_model="$(get_env "$CONFIG_DIR/backend.env" OLLAMA_MODEL)"
-    if [ -n "$active_model" ]; then MODEL="$active_model"; fi
+  local active_embed_model=""
+  if [ -f "$CONFIG_DIR/backend.env" ]; then
+    if [ "$MODEL_EXPLICIT" = "0" ]; then
+      active_model="$(get_env "$CONFIG_DIR/backend.env" OLLAMA_MODEL)"
+      if [ -n "$active_model" ]; then MODEL="$active_model"; fi
+    fi
+    if [ "$EMBED_MODEL_EXPLICIT" = "0" ]; then
+      active_embed_model="$(get_env "$CONFIG_DIR/backend.env" OLLAMA_EMBED_MODEL)"
+      if [ -n "$active_embed_model" ]; then EMBED_MODEL="$active_embed_model"; fi
+    fi
   fi
 
   ensure_config
   resolve_templates
   ensure_ollama
   ensure_model
+  ensure_embed_model
   deploy_app
   build_app
   migrate_database

@@ -32,6 +32,16 @@ export class HealthController {
       uptimeSeconds: Math.round(process.uptime()),
       database,
       ollama,
+      llm: {
+        provider: (process.env.LLM_PROVIDER ?? 'ollama').trim().toLowerCase(),
+        model: process.env.LLM_PROVIDER === 'openai'
+          ? (process.env.LLM_MODEL || process.env.OLLAMA_MODEL || '')
+          : (process.env.OLLAMA_MODEL ?? ''),
+        embedModel: process.env.OLLAMA_EMBED_MODEL ?? '',
+      },
+      webSearch: {
+        enabled: (process.env.WEB_SEARCH_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
+      },
     };
   }
 

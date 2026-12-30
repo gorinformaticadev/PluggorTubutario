@@ -9,6 +9,8 @@
     "start:prod": "node dist/main.js",
     "prisma:generate": "prisma generate",
     "prisma:deploy": "prisma migrate deploy",
+    "test": "node --test tests/*.mjs",
+    "benchmark:rag": "node --expose-gc scripts/benchmark-rag.mjs",
     "postinstall": "prisma generate"
   },
   "dependencies": {

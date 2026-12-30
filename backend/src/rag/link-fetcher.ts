@@ -223,6 +223,7 @@ function htmlToText(html: string): string {
     .filter((line) => line.length > 0);
 
   // Remove sobras de interface dos sites (avaliacao do artigo, autor, navegacao).
+
   const kept: string[] = [];
   let dropAuthor = false;
   let lastWasUseful = false;
@@ -360,6 +361,42 @@ function linkPriority(link: string, origin: URL): number {
   } catch {
     return 3;
   }
+}
+
+/** Verificacao sincrona de URL publica http(s) (sem DNS), para filtrar candidatos. */
+export function isPublicHttpUrl(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.localhost')) {
+    return false;
+  }
+  if (isIP(host)) return !isPrivateIp(host);
+  return true;
+}
+
+/**
+ * Le uma pagina publica e devolve texto limpo (usado pela pesquisa web).
+ * Aplica as mesmas protecoes SSRF e limites do leitor de links.
+ */
+export async function fetchPublicText(
+  url: string,
+  maxChars = 4000,
+): Promise<{ url: string; title: string; text: string }> {
+  const page = await requestPage(url);
+  const isPlain = page.contentType.startsWith('text/plain');
+  const fullText = isPlain
+    ? page.html.replace(/\r/g, '').replace(/[ \t]+/g, ' ').trim()
+    : htmlToText(page.html);
+  const title = isPlain ? new URL(page.url).hostname : extractTitle(page.html, page.url);
+  const limit = Number.isFinite(maxChars) && maxChars > 200 ? maxChars : 4000;
+  return { url: page.url, title, text: trimToLimit(fullText, limit) };
 }
 
 /**
