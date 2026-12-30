@@ -49,6 +49,11 @@ export default function AppHeader({
             </Link>
           ) : null}
           {isAdmin ? (
+            <Link className={linkClass('/ia')} href="/ia">
+              IA
+            </Link>
+          ) : null}
+          {isAdmin ? (
             <Link className={linkClass('/backup')} href="/backup">
               Backup
             </Link>

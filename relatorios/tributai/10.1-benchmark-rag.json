@@ -1,0 +1,193 @@
+{
+  "generatedAt": "2026-12-30T12:01:52.599Z",
+  "environment": {
+    "node": "v24.16.0",
+    "platform": "win32",
+    "arch": "x64",
+    "topK": 2,
+    "queriesPerSize": {
+      "100": 15,
+      "1000": 15,
+      "5000": 6,
+      "10000": 4
+    },
+    "embeddingModel": "bench-embed",
+    "embeddingDim": 32,
+    "sizes": [
+      100,
+      1000,
+      5000,
+      10000
+    ]
+  },
+  "results": [
+    {
+      "size": 100,
+      "engine": "anterior",
+      "coldMs": 36.46,
+      "coldDbQueries": 2,
+      "warmMs": {
+        "p50": 4.98,
+        "p95": 8.47,
+        "p99": 8.47,
+        "avg": 5.28
+      },
+      "warmDbQueriesAvg": 0,
+      "coldDbQueriesLabel": 2,
+      "memoryBeforeMb": 10.01,
+      "memoryAfterIndexMb": 10.8,
+      "memoryDeltaMb": 0.79
+    },
+    {
+      "size": 100,
+      "engine": "novo",
+      "coldMs": 31.23,
+      "coldDbQueries": 5,
+      "warmMs": {
+        "p50": 15.24,
+        "p95": 20.98,
+        "p99": 20.98,
+        "avg": 15.98
+      },
+      "warmDbQueriesAvg": 4,
+      "memoryBeforeMb": 10.41,
+      "memoryAfterIndexMb": 10.87,
+      "memoryDeltaMb": 0.46,
+      "lexicalSource": "fts",
+      "sampleMetric": {
+        "expansionMs": 0,
+        "lexicalMs": 3,
+        "semanticMs": 0,
+        "scoringMs": 11,
+        "totalMs": 14,
+        "candidates": 100
+      }
+    },
+    {
+      "size": 1000,
+      "engine": "anterior",
+      "coldMs": 392.93,
+      "coldDbQueries": 2,
+      "warmMs": {
+        "p50": 208.87,
+        "p95": 310.77,
+        "p99": 310.77,
+        "avg": 208.73
+      },
+      "warmDbQueriesAvg": 0,
+      "coldDbQueriesLabel": 2,
+      "memoryBeforeMb": 10.87,
+      "memoryAfterIndexMb": 15.94,
+      "memoryDeltaMb": 5.07
+    },
+    {
+      "size": 1000,
+      "engine": "novo",
+      "coldMs": 49.6,
+      "coldDbQueries": 5,
+      "warmMs": {
+        "p50": 29.23,
+        "p95": 39.55,
+        "p99": 39.55,
+        "avg": 30.63
+      },
+      "warmDbQueriesAvg": 4,
+      "memoryBeforeMb": 11.9,
+      "memoryAfterIndexMb": 12.32,
+      "memoryDeltaMb": 0.42,
+      "lexicalSource": "fts",
+      "sampleMetric": {
+        "expansionMs": 0,
+        "lexicalMs": 11,
+        "semanticMs": 1,
+        "scoringMs": 16,
+        "totalMs": 28,
+        "candidates": 151
+      }
+    },
+    {
+      "size": 5000,
+      "engine": "anterior",
+      "coldMs": 10194.32,
+      "coldDbQueries": 2,
+      "warmMs": {
+        "p50": 13404.24,
+        "p95": 16221.32,
+        "p99": 16221.32,
+        "avg": 12487.28
+      },
+      "warmDbQueriesAvg": 0,
+      "coldDbQueriesLabel": 2,
+      "memoryBeforeMb": 12.28,
+      "memoryAfterIndexMb": 36.23,
+      "memoryDeltaMb": 23.95
+    },
+    {
+      "size": 5000,
+      "engine": "novo",
+      "coldMs": 209.32,
+      "coldDbQueries": 5,
+      "warmMs": {
+        "p50": 106.92,
+        "p95": 113.61,
+        "p99": 113.61,
+        "avg": 106.43
+      },
+      "warmDbQueriesAvg": 4,
+      "memoryBeforeMb": 16.63,
+      "memoryAfterIndexMb": 17.88,
+      "memoryDeltaMb": 1.25,
+      "lexicalSource": "fts",
+      "sampleMetric": {
+        "expansionMs": 1,
+        "lexicalMs": 90,
+        "semanticMs": 1,
+        "scoringMs": 22,
+        "totalMs": 114,
+        "candidates": 154
+      }
+    },
+    {
+      "size": 10000,
+      "engine": "anterior",
+      "coldMs": 60397.41,
+      "coldDbQueries": 2,
+      "warmMs": {
+        "p50": 72465.68,
+        "p95": 87169.41,
+        "p99": 87169.41,
+        "avg": 67956.29
+      },
+      "warmDbQueriesAvg": 2,
+      "coldDbQueriesLabel": 2,
+      "memoryBeforeMb": 17.99,
+      "memoryAfterIndexMb": 60.99,
+      "memoryDeltaMb": 43
+    },
+    {
+      "size": 10000,
+      "engine": "novo",
+      "coldMs": 723.4,
+      "coldDbQueries": 5,
+      "warmMs": {
+        "p50": 460.92,
+        "p95": 480.09,
+        "p99": 480.09,
+        "avg": 426.58
+      },
+      "warmDbQueriesAvg": 4,
+      "memoryBeforeMb": 21.71,
+      "memoryAfterIndexMb": 23.23,
+      "memoryDeltaMb": 1.52,
+      "lexicalSource": "fts",
+      "sampleMetric": {
+        "expansionMs": 1,
+        "lexicalMs": 411,
+        "semanticMs": 3,
+        "scoringMs": 46,
+        "totalMs": 461,
+        "candidates": 156
+      }
+    }
+  ]
+}
