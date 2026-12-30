@@ -345,7 +345,7 @@ export class RagService {
       .slice(-2);
   }
 
-  buildContextMessages(question: string, context: SearchResult[], history: ChatTurn[] = [], persona?: string | null): LlmChatMessage[] {
+  buildContextMessages(question: string, context: SearchResult[], history: ChatTurn[] = [], persona?: string | null, images?: string[]): LlmChatMessage[] {
     const excerpts = this.contextExcerpts(context);
     const system = [
       this.personaOf(persona),
@@ -378,11 +378,11 @@ export class RagService {
     systemParts.push(['Trechos da base de conhecimento:', excerpts].join('\n'));
     return [
       { role: 'system', content: systemParts.join('\n') },
-      { role: 'user', content: question },
+      { role: 'user', content: question, ...(images && images.length ? { images } : {}) },
     ];
   }
 
-  buildGeneralMessages(question: string, history: ChatTurn[] = [], persona?: string | null): LlmChatMessage[] {
+  buildGeneralMessages(question: string, history: ChatTurn[] = [], persona?: string | null, images?: string[]): LlmChatMessage[] {
     const system = [
       this.personaOf(persona),
       '',
@@ -403,11 +403,11 @@ export class RagService {
     }
     return [
       { role: 'system', content: parts.join('\n') },
-      { role: 'user', content: question },
+      { role: 'user', content: question, ...(images && images.length ? { images } : {}) },
     ];
   }
 
-  buildWebMessages(question: string, results: SearchResult[], history: ChatTurn[] = [], persona?: string | null): LlmChatMessage[] {
+  buildWebMessages(question: string, results: SearchResult[], history: ChatTurn[] = [], persona?: string | null, images?: string[]): LlmChatMessage[] {
     const excerpts = results
       .map((r, i) => {
         const url = r.source ? ` | URL: ${r.source}` : '';
@@ -436,7 +436,7 @@ export class RagService {
     parts.push(`Trechos externos:\n${excerpts}`);
     return [
       { role: 'system', content: parts.join('\n') },
-      { role: 'user', content: question },
+      { role: 'user', content: question, ...(images && images.length ? { images } : {}) },
     ];
   }
 
@@ -444,7 +444,7 @@ export class RagService {
    * Conversa social curta (cumprimento, agradecimento, identidade, capacidades).
    * Não consulta base nem internet: responde direto com a personalidade do perfil.
    */
-  buildDirectMessages(question: string, history: ChatTurn[] = [], persona?: string | null): LlmChatMessage[] {
+  buildDirectMessages(question: string, history: ChatTurn[] = [], persona?: string | null, images?: string[]): LlmChatMessage[] {
     const kind = detectSmallTalk(question) ?? 'greeting';
     const system = [
       this.personaOf(persona),
@@ -462,7 +462,7 @@ export class RagService {
     return [
       { role: 'system', content: system },
       ...turns,
-      { role: 'user', content: question },
+      { role: 'user', content: question, ...(images && images.length ? { images } : {}) },
     ] as LlmChatMessage[];
   }
 
@@ -483,33 +483,33 @@ export class RagService {
   }
 
   /** Chama o modelo de chat com os trechos recuperados da base. */
-  async generate(question: string, context: SearchResult[], history: ChatTurn[] = [], persona?: string | null): Promise<string> {
+  async generate(question: string, context: SearchResult[], history: ChatTurn[] = [], persona?: string | null, images?: string[]): Promise<string> {
     if (context.length === 0) {
       return NO_INFO_REPLY;
     }
     const prompt = persona ?? (await this.personaPrompt());
-    return this.runChat(this.buildContextMessages(question, context, history, prompt), 'chat_base');
+    return this.runChat(this.buildContextMessages(question, context, history, prompt, images), 'chat_base');
   }
 
   /** Resposta usando conhecimento geral (sem documento cadastrado). */
-  async generateGeneral(question: string, history: ChatTurn[] = [], persona?: string | null): Promise<string> {
+  async generateGeneral(question: string, history: ChatTurn[] = [], persona?: string | null, images?: string[]): Promise<string> {
     const prompt = persona ?? (await this.personaPrompt());
-    return this.runChat(this.buildGeneralMessages(question, history, prompt), 'chat_general');
+    return this.runChat(this.buildGeneralMessages(question, history, prompt, images), 'chat_general');
   }
 
   /** Resposta direta para conversa social (sem busca na base ou na web). */
-  async generateDirect(question: string, history: ChatTurn[] = [], persona?: string | null): Promise<string> {
+  async generateDirect(question: string, history: ChatTurn[] = [], persona?: string | null, images?: string[]): Promise<string> {
     const prompt = persona ?? (await this.personaPrompt());
-    return this.runChat(this.buildDirectMessages(question, history, prompt), 'chat_general');
+    return this.runChat(this.buildDirectMessages(question, history, prompt, images), 'chat_general');
   }
 
   /** Resposta usando trechos de pesquisa web, com comparação de fontes. */
-  async generateFromWeb(question: string, results: SearchResult[], history: ChatTurn[] = [], persona?: string | null): Promise<string> {
+  async generateFromWeb(question: string, results: SearchResult[], history: ChatTurn[] = [], persona?: string | null, images?: string[]): Promise<string> {
     if (results.length === 0) {
-      return this.generateGeneral(question, history, persona);
+      return this.generateGeneral(question, history, persona, images);
     }
     const prompt = persona ?? (await this.personaPrompt());
-    return this.runChat(this.buildWebMessages(question, results, history, prompt), 'chat_web');
+    return this.runChat(this.buildWebMessages(question, results, history, prompt, images), 'chat_web');
   }
 
   /** Transmissão progressiva de tokens a partir das mensagens montadas. */

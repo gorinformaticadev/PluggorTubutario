@@ -16,9 +16,19 @@ export interface LlmGenerateOptions {
   purpose?: string;
 }
 
+export type LlmContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
 export interface LlmChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  images?: string[];
+}
+
+/** Passa as mensagens para o Ollama, preservando o campo images quando presente. */
+export function toOllamaMessages(messages: LlmChatMessage[]): any[] {
+  return messages.map((m) => (m.images && m.images.length ? { ...m, images: m.images.map((v) => v.replace(/^data:[^,]*,/, '')) } : m));
 }
 
 /** Converte inteiro positivo/zero sem aceitar prefixo parcial (ex.: "2abc"). */
@@ -375,7 +385,7 @@ export class LlmService {
       const res = await fetch(`${this.baseUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: this.resolveChatModel(options), messages, stream: false, options: { temperature: 0.1 } }),
+        body: JSON.stringify({ model: this.resolveChatModel(options), messages: toOllamaMessages(messages as any), stream: false, options: { temperature: 0.1 } }),
         signal: controller.signal,
       });
       clearTimeout(timer);
@@ -430,7 +440,7 @@ export class LlmService {
         res = await fetch(`${this.baseUrl}/api/chat`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model: this.resolveChatModel(options), messages, stream: true, options: { temperature: 0.1 } }),
+          body: JSON.stringify({ model: this.resolveChatModel(options), messages: toOllamaMessages(messages as any), stream: true, options: { temperature: 0.1 } }),
           signal: controller.signal,
         });
       }

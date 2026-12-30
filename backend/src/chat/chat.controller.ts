@@ -21,16 +21,32 @@ import { OrganizationsService } from '../organizations/organizations.service';
 import { PrivacyService } from '../privacy/privacy.service';
 import { ProposalsService } from '../proposals/proposals.service';
 import { detectSmallTalk } from '../ai/small-talk';
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+
+const execFileAsync = promisify(execFile);
 
 const NO_CONTEXT_REPLY =
   'Não encontrei informações sobre isso na base de conhecimento cadastrada. ' +
   'Reformule a pergunta ou peça ao administrador para adicionar um documento ou link sobre o assunto.';
 
+type AttachmentInput = {
+  name?: string;
+  mimeType?: string;
+  data?: string;
+};
+
+const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_ATTACHMENTS = 5;
+
 class ChatDto {
+  @IsOptional()
   @IsString()
-  @MinLength(1)
-  @MaxLength(2000)
-  message!: string;
+  @MaxLength(8000)
+  message?: string;
 
   @IsOptional()
   @IsString()
@@ -41,7 +57,83 @@ class ChatDto {
   @IsString()
   @MaxLength(100)
   orgId?: string;
+
+  @IsOptional()
+  attachments?: AttachmentInput[];
 }
+
+function decodeDataUrl(dataUrl: string): { mimeType: string; buffer: Buffer } | null {
+  const match = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(dataUrl || '');
+  if (!match) return null;
+  const mimeType = (match[1] || 'application/octet-stream').toLowerCase();
+  const isBase64 = Boolean(match[2]);
+  try {
+    const buffer = isBase64 ? Buffer.from(match[3], 'base64') : Buffer.from(decodeURIComponent(match[3]), 'utf8');
+    if (buffer.length === 0 || buffer.length > MAX_ATTACHMENT_BYTES) return null;
+    return { mimeType, buffer };
+  } catch {
+    return null;
+  }
+}
+
+function decodeTextBuffer(buffer: Buffer): string {
+  const utf8 = buffer.toString('utf8').replace(/^\uFEFF/, '');
+  // Detecta UTF-16 com BOM ou muitos bytes nulos.
+  if (utf8.includes('\u0000')) {
+    const utf16le = buffer.toString('utf16le').replace(/^\uFEFF/, '');
+    if (!utf16le.includes('\u0000')) return utf16le;
+  }
+  return utf8;
+}
+
+async function extractPdfText(buffer: Buffer): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tributai-attach-'));
+  const file = path.join(dir, 'input.pdf');
+  try {
+    await fs.writeFile(file, buffer);
+    const { stdout } = await execFileAsync('pdftotext', ['-layout', file, '-'], { timeout: 30000, maxBuffer: 10 * 1024 * 1024 });
+    return String(stdout || '').trim();
+  } catch {
+    return '';
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function extractDocxText(buffer: Buffer): Promise<string> {
+  try {
+    // .docx é um ZIP; extrai o document.xml via unzip do sistema quando disponível.
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tributai-attach-'));
+    const file = path.join(dir, 'input.docx');
+    try {
+      await fs.writeFile(file, buffer);
+      const { stdout } = await execFileAsync('unzip', ['-p', file, 'word/document.xml'], { timeout: 20000, maxBuffer: 10 * 1024 * 1024 });
+      const xml = String(stdout || '');
+      return xml
+        .replace(/<w:p[ >][^>]*>/g, '\n')
+        .replace(/<\/w:p>/g, '\n')
+        .replace(/<w:tab[^>]*\/>/g, '\t')
+        .replace(/<w:br[^>]*\/>/g, '\n')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  } catch {
+    return '';
+  }
+}
+
+const TEXT_EXTENSIONS = new Set([
+  '.txt', '.md', '.csv', '.tsv', '.json', '.xml', '.html', '.htm', '.log', '.yaml', '.yml', '.ini', '.conf',
+  '.js', '.ts', '.jsx', '.tsx', '.css', '.sql', '.sh', '.bat', '.ps1', '.py', '.java', '.cs', '.php', '.rb', '.go',
+]);
 
 type AnswerMode = 'base' | 'web' | 'general' | 'direct' | 'none';
 
@@ -206,27 +298,28 @@ export class ChatController {
     webResults: SearchResult[],
     mode: AnswerMode,
     persona?: string,
+    images?: string[],
   ): Promise<string> {
     if (mode === 'direct') {
       if (typeof (this.rag as any).generateDirect === 'function') {
-        return this.rag.generateDirect(safeMessage, history, persona);
+        return this.rag.generateDirect(safeMessage, history, persona, images);
       }
       if (typeof (this.rag as any).generateGeneral === 'function') {
-        return this.rag.generateGeneral(safeMessage, history, persona);
+        return this.rag.generateGeneral(safeMessage, history, persona, images);
       }
       return NO_CONTEXT_REPLY;
     }
     if (mode === 'base' && context.length > 0) {
-      return this.rag.generate(safeMessage, context, history, persona);
+      return this.rag.generate(safeMessage, context, history, persona, images);
     }
     if (mode === 'web' && webResults.length > 0) {
       if (typeof (this.rag as any).generateFromWeb === 'function') {
-        return this.rag.generateFromWeb(safeMessage, webResults, history, persona);
+        return this.rag.generateFromWeb(safeMessage, webResults, history, persona, images);
       }
-      return this.rag.generate(safeMessage, webResults, history, persona);
+      return this.rag.generate(safeMessage, webResults, history, persona, images);
     }
     if (mode === 'general' && typeof (this.rag as any).generateGeneral === 'function') {
-      return this.rag.generateGeneral(safeMessage, history, persona);
+      return this.rag.generateGeneral(safeMessage, history, persona, images);
     }
     return NO_CONTEXT_REPLY;
   }
@@ -253,6 +346,55 @@ export class ChatController {
     }
   }
 
+  private async processAttachments(
+    attachments: AttachmentInput[] | undefined,
+  ): Promise<{ enrichedMessage: string; images: string[] }> {
+    const list = (attachments || []).slice(0, MAX_ATTACHMENTS);
+    const images: string[] = [];
+    const parts: string[] = [];
+    for (const att of list) {
+      const name = String(att?.name || 'anexo').slice(0, 200);
+      const mime = String(att?.mimeType || '').toLowerCase();
+      const data = String(att?.data || '');
+      const decoded = decodeDataUrl(data);
+      const buffer = decoded?.buffer;
+      const resolvedMime = (decoded?.mimeType || mime || '').toLowerCase();
+      const isImage = resolvedMime.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
+      if (isImage) {
+        const dataUrl = data.startsWith('data:') ? data : `data:${resolvedMime || 'image/png'};base64,${data}`;
+        if (dataUrl.length <= MAX_ATTACHMENT_BYTES * 2) images.push(dataUrl);
+        continue;
+      }
+      let text = '';
+      const ext = path.extname(name).toLowerCase();
+      if (buffer) {
+        if (resolvedMime === 'application/pdf' || ext === '.pdf') {
+          text = await extractPdfText(buffer);
+          if (!text) text = '[Não foi possível extrair texto do PDF (pdftotext indisponível ou arquivo protegido).]';
+        } else if (
+          resolvedMime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+          ext === '.docx'
+        ) {
+          text = await extractDocxText(buffer);
+          if (!text) text = '[Não foi possível extrair texto do DOCX.]';
+        } else if (
+          resolvedMime.startsWith('text/') ||
+          resolvedMime === 'application/json' ||
+          resolvedMime === 'application/csv' ||
+          TEXT_EXTENSIONS.has(ext)
+        ) {
+          text = decodeTextBuffer(buffer);
+        } else {
+          text = `[Arquivo ${name} (${resolvedMime || 'tipo desconhecido'}) não suportado para extração de texto.]`;
+        }
+      } else {
+        text = `[Anexo ${name} sem conteúdo decodificável.]`;
+      }
+      parts.push(`\n\n--- Anexo: ${name} ---\n${String(text).slice(0, 50000)}\n--- Fim do anexo ---`);
+    }
+    return { enrichedMessage: parts.join(''), images };
+  }
+
   @Post()
   async send(@Body() dto: ChatDto, @Req() req: RequestLike) {
     const userId = String(req.user?.id ?? '');
@@ -260,25 +402,28 @@ export class ChatController {
       throw new UnauthorizedException('Não autenticado.');
     }
 
+    const processed = await this.processAttachments(dto.attachments);
+    const originalMessage = (dto.message || '').trim() || (processed.images.length ? 'Analise o(s) anexo(s).' : '');
+    const finalMessage = (originalMessage + processed.enrichedMessage).trim() || originalMessage;
     // Privacy Guard: mascara dados sensiveis antes de buscar, enviar ao modelo e persistir.
-    const safeMessage = this.privacy.mask(dto.message).masked;
-    const { conversationId, history, effectiveOrgId } = await this.prepareConversation(dto, userId, safeMessage);
+    const safeFinal = this.privacy.mask(finalMessage).masked;
+    const { conversationId, history, effectiveOrgId } = await this.prepareConversation(dto, userId, safeFinal);
 
     const persona = await this.loadPersona();
-    const smallTalk = detectSmallTalk(safeMessage);
+    const smallTalk = detectSmallTalk(safeFinal);
     const { context, webResults, mode } = smallTalk
       ? { context: [] as SearchResult[], webResults: [] as SearchResult[], mode: 'direct' as AnswerMode }
-      : await this.resolveAnswer(safeMessage, history, effectiveOrgId);
-    const rawReply = await this.produceText(safeMessage, history, context, webResults, mode, persona);
+      : await this.resolveAnswer(safeFinal, history, effectiveOrgId);
+    const rawReply = await this.produceText(safeFinal, history, context, webResults, mode, persona, processed.images);
     const reply = this.privacy.mask(rawReply).masked;
     const sources = this.mapSources(context, webResults);
 
-    const persisted = await this.persistMessages(conversationId, safeMessage, reply, context, webResults);
+    const persisted = await this.persistMessages(conversationId, safeFinal, reply, context, webResults);
     const proposalId = await this.proposeKnowledge(
       userId,
       conversationId,
       effectiveOrgId,
-      safeMessage,
+      safeFinal,
       reply,
       mode,
       sources,
@@ -308,7 +453,10 @@ export class ChatController {
     }
 
     try {
-      const safeMessage = this.privacy.mask(dto.message).masked;
+      const processed = await this.processAttachments(dto.attachments);
+      const originalMessage = (dto.message || '').trim() || (processed.images.length ? 'Analise o(s) anexo(s).' : '');
+      const finalMessage = (originalMessage + processed.enrichedMessage).trim() || originalMessage;
+      const safeMessage = this.privacy.mask(finalMessage).masked;
       const { conversationId, history, effectiveOrgId } = await this.prepareConversation(dto, userId, safeMessage);
       writeEvent('meta', { conversationId });
 
@@ -325,11 +473,11 @@ export class ChatController {
       const usingStream = typeof ragAny.streamReply === 'function';
       if (usingStream) {
         let messages: any[] | null = null;
-        if (mode === 'base') messages = this.rag.buildContextMessages(safeMessage, context, history, persona);
-        else if (mode === 'web') messages = this.rag.buildWebMessages(safeMessage, webResults, history, persona);
-        else if (mode === 'general') messages = this.rag.buildGeneralMessages(safeMessage, history, persona);
+        if (mode === 'base') messages = this.rag.buildContextMessages(safeMessage, context, history, persona, processed.images);
+        else if (mode === 'web') messages = this.rag.buildWebMessages(safeMessage, webResults, history, persona, processed.images);
+        else if (mode === 'general') messages = this.rag.buildGeneralMessages(safeMessage, history, persona, processed.images);
         else if (mode === 'direct' && typeof ragAny.buildDirectMessages === 'function') {
-          messages = ragAny.buildDirectMessages(safeMessage, history, persona);
+          messages = ragAny.buildDirectMessages(safeMessage, history, persona, processed.images);
         }
         if (messages && messages.length > 0) {
           const purpose = mode === 'base' ? 'chat_base' : mode === 'web' ? 'chat_web' : 'chat_general';
@@ -340,7 +488,7 @@ export class ChatController {
         }
       }
       if (!rawReply) {
-        const text = await this.produceText(safeMessage, history, context, webResults, mode, persona);
+        const text = await this.produceText(safeMessage, history, context, webResults, mode, persona, processed.images);
         rawReply = text;
         writeEvent('token', { token: this.privacy.mask(text).masked });
       }

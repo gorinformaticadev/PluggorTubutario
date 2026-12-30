@@ -10,8 +10,17 @@ type Message = {
   sources?: Source[];
   mode?: string;
   proposalId?: string;
+  attachments?: { name: string; mimeType: string }[];
 };
 type OrgOption = { id: string; name: string };
+type Attachment = {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  dataUrl: string;
+};
+type QueuedMessage = { text: string; attachments: Attachment[] };
 
 export default function ChatSidebar({
   open,
@@ -22,11 +31,16 @@ export default function ChatSidebar({
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [queue, setQueue] = useState<QueuedMessage[]>([]);
   const [loading, setLoading] = useState(false);
   const [conversationId, setConversationId] = useState<string | undefined>(undefined);
   const [orgs, setOrgs] = useState<OrgOption[]>([]);
   const [orgId, setOrgId] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -76,7 +90,7 @@ export default function ChatSidebar({
     });
   }
 
-  async function sendFallback(text: string, conversationAtSend: string | undefined, orgAtSend: string) {
+  async function sendFallback(text: string, conversationAtSend: string | undefined, orgAtSend: string, atts: Attachment[]) {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -85,6 +99,7 @@ export default function ChatSidebar({
         message: text,
         conversationId: conversationAtSend,
         ...(conversationAtSend ? {} : orgAtSend ? { orgId: orgAtSend } : {}),
+        attachments: atts.map((a) => ({ name: a.name, mimeType: a.mimeType, data: a.dataUrl })),
       }),
     });
     let data: {
@@ -120,31 +135,36 @@ export default function ChatSidebar({
     }));
   }
 
-  async function send() {
-    const text = input.trim();
-    if (!text || loading) {
-      return;
-    }
+  async function sendNow(text: string, atts: Attachment[]) {
+    const trimmed = text.trim();
+    if (!trimmed && atts.length === 0) return;
     const conversationAtSend = conversationId;
     const orgAtSend = orgId;
-    setMessages((m) => [...m, { role: 'user', content: text }, { role: 'assistant', content: '' }]);
-    setInput('');
+    setMessages((m) => [
+      ...m,
+      { role: 'user', content: trimmed, attachments: atts.map((a) => ({ name: a.name, mimeType: a.mimeType })) },
+      { role: 'assistant', content: '' },
+    ]);
     setLoading(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
     let streamed = false;
     try {
       const res = await fetch('/api/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
+        signal: controller.signal,
         body: JSON.stringify({
-          message: text,
+          message: trimmed,
           conversationId: conversationAtSend,
           ...(conversationAtSend ? {} : orgAtSend ? { orgId: orgAtSend } : {}),
+          attachments: atts.map((a) => ({ name: a.name, mimeType: a.mimeType, data: a.dataUrl })),
         }),
       });
       const contentType = res.headers.get('content-type') ?? '';
       if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
-        await sendFallback(text, conversationAtSend, orgAtSend);
+        await sendFallback(trimmed, conversationAtSend, orgAtSend, atts);
         return;
       }
       const reader = res.body.getReader();
@@ -192,7 +212,7 @@ export default function ChatSidebar({
       }
       if (eventError) {
         if (!streamed) {
-          await sendFallback(text, conversationAtSend, orgAtSend);
+          await sendFallback(trimmed, conversationAtSend, orgAtSend, atts);
         } else {
           updateAssistant((msg) => ({
             ...msg,
@@ -200,35 +220,122 @@ export default function ChatSidebar({
           }));
         }
       } else if (!streamed) {
-        // Nenhum token recebido: garante uma resposta visível.
         updateAssistant((msg) => ({ ...msg, content: msg.content || 'Sem resposta do modelo.' }));
       }
-    } catch {
-      try {
-        await sendFallback(text, conversationAtSend, orgAtSend);
-      } catch {
-        updateAssistant(() => ({ role: 'assistant', content: 'Erro de comunicação com o servidor.' }));
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') {
+        updateAssistant((msg) => ({
+          ...msg,
+          content: msg.content ? `${msg.content}\n\n[interrompido]` : '[interrompido]',
+        }));
+      } else {
+        try {
+          await sendFallback(trimmed, conversationAtSend, orgAtSend, atts);
+        } catch {
+          updateAssistant(() => ({ role: 'assistant', content: 'Erro de comunicação com o servidor.' }));
+        }
       }
     } finally {
+      abortRef.current = null;
       setLoading(false);
     }
   }
+
+  // Auto-send next queued message when current finishes.
+  useEffect(() => {
+    if (!loading && queue.length > 0) {
+      const next = queue[0];
+      setQueue((q) => q.slice(1));
+      void sendNow(next.text, next.attachments);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, queue]);
 
   function newConversation() {
     setMessages([]);
     setConversationId(undefined);
     setInput('');
+    setAttachments([]);
+    setQueue([]);
     setLoading(false);
+    abortRef.current?.abort();
   }
 
   function changeOrg(nextOrgId: string) {
     if (loading) return;
     setOrgId(nextOrgId);
-    // Trocar a organização inicia uma nova conversa: não mantém contexto da organização anterior.
     setMessages([]);
     setConversationId(undefined);
     setInput('');
+    setAttachments([]);
+    setQueue([]);
   }
+
+  function handleSend() {
+    const text = input;
+    const atts = attachments;
+    if (!text.trim() && atts.length === 0) return;
+    if (loading) {
+      setQueue((q) => [...q, { text: text.trim(), attachments: atts }]);
+      setInput('');
+      setAttachments([]);
+      if (textareaRef.current) textareaRef.current.style.height = 'auto';
+      return;
+    }
+    setInput('');
+    setAttachments([]);
+    if (textareaRef.current) textareaRef.current.style.height = 'auto';
+    void sendNow(text.trim(), atts);
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSend();
+    }
+  }
+
+  function handleFiles(files: FileList | null) {
+    if (!files) return;
+    const list = Array.from(files);
+    const next: Attachment[] = [];
+    for (const file of list) {
+      if (file.size > 8 * 1024 * 1024) {
+        continue;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        setAttachments((prev) => [
+          ...prev,
+          { id: `${file.name}-${Date.now()}-${Math.random()}`, name: file.name, mimeType: file.type || 'application/octet-stream', size: file.size, dataUrl },
+        ]);
+      };
+      reader.readAsDataURL(file);
+    }
+    void next;
+  }
+
+  function removeAttachment(id: string) {
+    setAttachments((a) => a.filter((x) => x.id !== id));
+  }
+
+  function removeFromQueue(index: number) {
+    setQueue((q) => q.filter((_, i) => i !== index));
+  }
+
+  function stop() {
+    abortRef.current?.abort();
+  }
+
+  // Auto-resize textarea.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (el) {
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+    }
+  }, [input]);
 
   return (
     <>
@@ -300,7 +407,8 @@ export default function ChatSidebar({
               <strong>Como posso ajudar?</strong>
               <p>
                 Faça perguntas sobre tributação e sistemas de gestão. O assistente consulta a base
-                de conhecimento; quando necessário, pesquisa na internet e indica as fontes.
+                de conhecimento; quando necessário, pesquisa na internet e indica as fontes. Use
+                Shift+Enter para quebrar linha. Anexe imagens ou documentos para análise.
               </p>
             </div>
           ) : null}
@@ -316,6 +424,11 @@ export default function ChatSidebar({
                           ? 'Resposta geral (sem documento na base)'
                           : ''}
                     </span>
+                  </div>
+                ) : null}
+                {m.attachments && m.attachments.length > 0 ? (
+                  <div className="chat-sources" style={{ marginTop: 0, marginBottom: 6 }}>
+                    <span>Anexos: {m.attachments.map((a) => a.name).join(', ')}</span>
                   </div>
                 ) : null}
                 <div className="chat-text">{m.content}</div>
@@ -359,28 +472,89 @@ export default function ChatSidebar({
           <div ref={endRef} />
         </div>
 
+        {queue.length > 0 ? (
+          <div style={{ padding: '8px 16px', borderTop: '1px solid var(--border)', background: 'rgba(255,255,255,0.5)' }}>
+            <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>Na fila ({queue.length}):</div>
+            {queue.map((q, i) => (
+              <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, marginBottom: 2 }}>
+                <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {q.text || (q.attachments.length ? `[${q.attachments.length} anexo(s)]` : '')}
+                </span>
+                <button type="button" className="btn btn-small btn-ghost" onClick={() => removeFromQueue(i)} style={{ padding: '2px 6px' }}>
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        {attachments.length > 0 ? (
+          <div style={{ padding: '8px 16px', display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {attachments.map((a) => (
+              <span key={a.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 8px', borderRadius: 999, background: 'rgba(79,70,229,0.1)', fontSize: 12 }}>
+                {a.name}
+                <button type="button" onClick={() => removeAttachment(a.id)} style={{ border: 'none', background: 'transparent', cursor: 'pointer', padding: 0, lineHeight: 1 }}>×</button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+
         <form
           className="chat-form"
           onSubmit={(e) => {
             e.preventDefault();
-            void send();
+            handleSend();
           }}
         >
           <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              handleFiles(e.target.files);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            className="btn btn-small btn-ghost"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={loading}
+            aria-label="Anexar arquivo"
+            title="Anexar imagem ou documento"
+          >
+            📎
+          </button>
+          <textarea
+            ref={textareaRef}
             className="chat-input"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Pergunte sobre tributação..."
+            onKeyDown={handleKeyDown}
+            placeholder="Pergunte sobre tributação... (Enter envia, Shift+Enter quebra linha)"
             disabled={loading}
             aria-label="Mensagem"
+            rows={1}
+            style={{ resize: 'none', minHeight: 40, maxHeight: 140 }}
           />
-          <button
-            type="submit"
-            className="btn btn-primary btn-send"
-            disabled={loading || !input.trim()}
-          >
-            {loading ? '...' : 'Enviar'}
-          </button>
+          {loading ? (
+            <button
+              type="button"
+              className="btn btn-primary btn-send"
+              onClick={stop}
+            >
+              Parar
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="btn btn-primary btn-send"
+              disabled={!input.trim() && attachments.length === 0}
+            >
+              Enviar
+            </button>
+          )}
         </form>
       </aside>
     </>

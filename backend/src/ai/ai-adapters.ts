@@ -217,9 +217,14 @@ const ollamaAdapter: AiAdapter = {
 
   async chat(provider, messages, model, timeoutMs) {
     const base = apiBase(provider, 'http://127.0.0.1:11434');
+    const normalized = messages.map((m: any) =>
+      m?.images && Array.isArray(m.images) && m.images.length
+        ? { ...m, images: m.images.map((v: string) => String(v).replace(/^data:[^,]*,/, '')) }
+        : m,
+    );
     const res = await fetchWithTimeout(
       `${base}/api/chat`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT }, body: JSON.stringify({ model, messages, stream: false, options: { temperature: 0.1 } }) },
+      { method: 'POST', headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT }, body: JSON.stringify({ model, messages: normalized, stream: false, options: { temperature: 0.1 } }) },
       timeoutMs,
     );
     if (!res.ok) throw new Error(`Ollama HTTP ${res.status}`);
@@ -238,10 +243,15 @@ const ollamaAdapter: AiAdapter = {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
+      const normalized = messages.map((m: any) =>
+        m?.images && Array.isArray(m.images) && m.images.length
+          ? { ...m, images: m.images.map((v: string) => String(v).replace(/^data:[^,]*,/, '')) }
+          : m,
+      );
       const res = await fetch(`${base}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
-        body: JSON.stringify({ model, messages, stream: true, options: { temperature: 0.1 } }),
+        body: JSON.stringify({ model, messages: normalized, stream: true, options: { temperature: 0.1 } }),
         signal: controller.signal,
       });
       if (!res.ok) throw new Error(`Ollama HTTP ${res.status}`);
@@ -358,9 +368,18 @@ function openAiAdapter(type: 'openai_compatible' | 'openrouter' | 'gemini', defa
 
     async chat(provider, messages, model, timeoutMs) {
       const base = apiBase(provider, defaultBase);
+      const normalized = (messages as any[]).map((m) => {
+        if (m?.images && Array.isArray(m.images) && m.images.length) {
+          const parts: any[] = [];
+          if (m.content) parts.push({ type: 'text', text: String(m.content) });
+          for (const img of m.images) parts.push({ type: 'image_url', image_url: { url: String(img) } });
+          return { role: m.role, content: parts };
+        }
+        return m;
+      });
       const res = await fetchWithTimeout(
         `${base}/chat/completions`,
-        { method: 'POST', headers: { ...jsonHeaders(provider), ...openAiExtraHeaders(provider) }, body: JSON.stringify({ model, messages, temperature: 0.1, stream: false }) },
+        { method: 'POST', headers: { ...jsonHeaders(provider), ...openAiExtraHeaders(provider) }, body: JSON.stringify({ model, messages: normalized, temperature: 0.1, stream: false }) },
         timeoutMs,
       );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -373,10 +392,19 @@ function openAiAdapter(type: 'openai_compatible' | 'openrouter' | 'gemini', defa
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
+        const normalized = (messages as any[]).map((m) => {
+          if (m?.images && Array.isArray(m.images) && m.images.length) {
+            const parts: any[] = [];
+            if (m.content) parts.push({ type: 'text', text: String(m.content) });
+            for (const img of m.images) parts.push({ type: 'image_url', image_url: { url: String(img) } });
+            return { role: m.role, content: parts };
+          }
+          return m;
+        });
         const res = await fetch(`${base}/chat/completions`, {
           method: 'POST',
           headers: { ...jsonHeaders(provider), ...openAiExtraHeaders(provider) },
-          body: JSON.stringify({ model, messages, temperature: 0.1, stream: true, stream_options: { include_usage: true } }),
+          body: JSON.stringify({ model, messages: normalized, temperature: 0.1, stream: true, stream_options: { include_usage: true } }),
           signal: controller.signal,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
