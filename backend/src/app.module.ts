@@ -17,6 +17,7 @@ import { MemoryModule } from './memory/memory.module';
 import { AuditModule } from './audit/audit.module';
 import { DeletionModule } from './deletion/deletion.module';
 import { LlmModule } from './llm/llm.module';
+import { AiModule } from './ai/ai.module';
 import { GovernanceModule } from './governance/governance.module';
 import { ProposalsService } from './proposals/proposals.service';
 import { ProposalsController } from './proposals/proposals.controller';
@@ -30,6 +31,7 @@ import { ProposalsController } from './proposals/proposals.controller';
     AuditModule,
     DeletionModule,
     LlmModule,
+    AiModule,
     GovernanceModule,
   ],
   controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController, ProposalsController],

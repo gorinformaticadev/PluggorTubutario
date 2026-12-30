@@ -1,4 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service';
+import { AiProvidersService, AiUnavailableError, type RuntimeCandidate } from '../ai/ai-providers.service';
+import { adapterForType, type AiAdapter } from '../ai/ai-adapters';
+import { sanitizeError } from '../ai/credential-crypto';
+import { WebSearchService, type WebSearchResult } from '../rag/web-search.service';
 
 export type LlmProvider = 'ollama' | 'openai';
 
@@ -7,6 +12,8 @@ export interface LlmGenerateOptions {
   timeoutMs?: number;
   retries?: number;
   provider?: LlmProvider;
+  /** Propósito na central de IA (chat_base, chat_web, chat_general, fallback...). */
+  purpose?: string;
 }
 
 export interface LlmChatMessage {
@@ -51,8 +58,10 @@ export class LlmService {
   private readonly fastModel: string;
   private active = 0;
   private queue: Array<{ resolve: () => void; reject: (e: any) => void }> = [];
+  private aiService: AiProvidersService | null = null;
+  private readonly web = new WebSearchService();
 
-  constructor() {
+  constructor(@Optional() private readonly prisma?: PrismaService) {
     this.baseUrl = process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
     this.defaultModel = process.env.OLLAMA_MODEL ?? 'qwen2.5:3b';
     this.maxConcurrency = parseStrictInt(process.env.LLM_MAX_CONCURRENCY, 2, 1, 'LLM_MAX_CONCURRENCY', this.logger);
@@ -78,13 +87,22 @@ export class LlmService {
     this.fastModel = process.env.LLM_FAST_MODEL?.trim() || this.defaultModel;
   }
 
+  private ai(): AiProvidersService | null {
+    if (!this.prisma) return null;
+    if (!this.aiService) {
+      this.aiService = new AiProvidersService(this.prisma);
+    }
+    return this.aiService;
+  }
+
   /** Informações não sensíveis do provedor ativo (para health/UI). */
-  getProviderInfo(): { provider: LlmProvider; model: string; fastModel: string; apiConfigured: boolean } {
+  getProviderInfo(): { provider: LlmProvider; model: string; fastModel: string; apiConfigured: boolean; central: boolean } {
     return {
       provider: this.provider,
       model: this.provider === 'openai' ? (process.env.LLM_MODEL?.trim() || this.defaultModel) : this.defaultModel,
       fastModel: this.fastModel,
       apiConfigured: this.provider !== 'openai' || this.apiKey.length > 0,
+      central: !!this.prisma,
     };
   }
 
@@ -120,7 +138,146 @@ export class LlmService {
     return options.model ?? (this.provider === 'openai' ? process.env.LLM_MODEL?.trim() || this.defaultModel : this.defaultModel);
   }
 
+  // ---------------------------------------------------------------------------
+  // Central de IA: execução com fallback, limites e registro de consumo
+  // ---------------------------------------------------------------------------
+
+  private adapterFor(candidate: RuntimeCandidate, purpose: string): AiAdapter {
+    const adapter = adapterForType(candidate.provider.type);
+    if (!adapter) throw new Error(`Sem adaptador para ${candidate.provider.type}.`);
+    const needed = purpose === 'web_search' ? 'webSearch' : purpose === 'embeddings' ? 'embed' : 'chat';
+    if (typeof (adapter as any)[needed] !== 'function') {
+      throw new Error(`Adaptador ${candidate.provider.type} não suporta ${needed}.`);
+    }
+    return adapter;
+  }
+
+  private async centralChat(
+    ai: AiProvidersService,
+    candidates: RuntimeCandidate[],
+    purpose: string,
+    messages: LlmChatMessage[],
+    options: LlmGenerateOptions,
+  ): Promise<string> {
+    const errors: string[] = [];
+    for (const candidate of candidates) {
+      const started = Date.now();
+      const model = candidate.model ?? options.model ?? '';
+      try {
+        const adapter = this.adapterFor(candidate, purpose);
+        const timeoutMs = Math.min(options.timeoutMs ?? candidate.provider.timeoutMs, candidate.provider.timeoutMs || 240000);
+        await this.acquire();
+        let result;
+        try {
+          result = await adapter.chat!(candidate.provider, messages, model, timeoutMs);
+        } finally {
+          this.release();
+        }
+        const text = String(result.text ?? '').trim();
+        if (!text) throw new Error('Resposta vazia do provedor de IA.');
+        await ai.recordUsage({
+          providerId: candidate.provider.id,
+          providerName: candidate.provider.name,
+          providerType: candidate.provider.type,
+          purpose,
+          model,
+          promptTokens: result.usage?.promptTokens ?? null,
+          completionTokens: result.usage?.completionTokens ?? null,
+          totalTokens: result.usage?.totalTokens ?? null,
+          costUsd: result.usage?.costUsd ?? null,
+          latencyMs: Date.now() - started,
+          ok: true,
+        });
+        if (candidate.provider.id) {
+          await this.prisma?.aiProvider.updateMany({
+            where: { id: candidate.provider.id, status: { not: 'connected' } },
+            data: { status: 'connected', lastError: null },
+          }).catch(() => {});
+        }
+        return text;
+      } catch (err) {
+        const message = sanitizeError(err, [candidate.provider.apiKey]);
+        errors.push(message);
+        this.logger.warn(`IA (${purpose}) falhou em "${candidate.provider.name}": ${message}`);
+        await ai.recordUsage({
+          providerId: candidate.provider.id,
+          providerName: candidate.provider.name,
+          providerType: candidate.provider.type,
+          purpose,
+          model,
+          latencyMs: Date.now() - started,
+          ok: false,
+          error: message,
+        });
+      }
+    }
+    const reason = errors[errors.length - 1] ? `: ${errors[errors.length - 1]}` : '';
+    throw new AiUnavailableError(`Serviço de IA indisponível no momento${reason}`);
+  }
+
+  private async centralEmbed(
+    ai: AiProvidersService,
+    candidates: RuntimeCandidate[],
+    text: string,
+    model: string | undefined,
+  ): Promise<number[] | null> {
+    for (const candidate of candidates) {
+      const started = Date.now();
+      const chosen = model ?? candidate.model ?? '';
+      if (!chosen) continue;
+      try {
+        const adapter = this.adapterFor(candidate, 'embeddings');
+        await this.acquire();
+        let vector: number[];
+        try {
+          vector = await adapter.embed!(candidate.provider, text.slice(0, 8000), chosen, Math.min(candidate.provider.timeoutMs || this.embedTimeoutMs, this.embedTimeoutMs));
+        } finally {
+          this.release();
+        }
+        if (!Array.isArray(vector) || vector.length === 0) throw new Error('Embedding vazio.');
+        await ai.recordUsage({
+          providerId: candidate.provider.id,
+          providerName: candidate.provider.name,
+          providerType: candidate.provider.type,
+          purpose: 'embeddings',
+          model: chosen,
+          latencyMs: Date.now() - started,
+          ok: true,
+        });
+        return vector;
+      } catch (err) {
+        const message = sanitizeError(err, [candidate.provider.apiKey]);
+        this.logger.warn(`Embeddings falharam em "${candidate.provider.name}": ${message}`);
+        await ai.recordUsage({
+          providerId: candidate.provider.id,
+          providerName: candidate.provider.name,
+          providerType: candidate.provider.type,
+          purpose: 'embeddings',
+          model: chosen,
+          latencyMs: Date.now() - started,
+          ok: false,
+          error: message,
+        });
+      }
+    }
+    return null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Geração, chat e streaming (central quando configurada; env como padrão)
+  // ---------------------------------------------------------------------------
+
   async generate(prompt: string, options: LlmGenerateOptions = {}): Promise<string> {
+    const ai = this.ai();
+    if (ai) {
+      const purpose = options.purpose ?? 'chat_general';
+      const resolution = await ai.resolveTool(purpose);
+      if (resolution.configured) {
+        if (!resolution.active) throw new AiUnavailableError('Ferramenta de IA desativada.');
+        if (resolution.candidates.length === 0) throw new AiUnavailableError('Nenhum provedor de IA disponível.');
+        return this.centralChat(ai, resolution.candidates, purpose, [{ role: 'user', content: prompt }], options);
+      }
+    }
     const model = options.model ?? this.defaultModel;
     const timeoutMs = options.timeoutMs ?? this.configuredTimeoutMs ?? 60000;
     const retries = options.retries ?? 1;
@@ -165,7 +322,7 @@ export class LlmService {
         return text;
       } catch (err) {
         lastError = err;
-        this.logger.warn(`Tentativa ${attempt + 1} falhou: ${err instanceof Error ? err.message : 'erro'}`);
+        this.logger.warn(`Tentativa ${attempt + 1} falhou: ${sanitizeError(err)}`);
       } finally {
         clearTimeout(timer);
         this.release();
@@ -182,6 +339,16 @@ export class LlmService {
   }
 
   async chat(messages: LlmChatMessage[], options: LlmGenerateOptions = {}): Promise<string> {
+    const ai = this.ai();
+    if (ai) {
+      const purpose = options.purpose ?? 'chat_general';
+      const resolution = await ai.resolveTool(purpose);
+      if (resolution.configured) {
+        if (!resolution.active) throw new AiUnavailableError('Ferramenta de IA desativada.');
+        if (resolution.candidates.length === 0) throw new AiUnavailableError('Nenhum provedor de IA disponível.');
+        return this.centralChat(ai, resolution.candidates, purpose, messages, options);
+      }
+    }
     const provider = this.resolveProvider(options);
     const timeoutMs = options.timeoutMs ?? this.configuredTimeoutMs ?? 240000;
     await this.acquire();
@@ -216,7 +383,7 @@ export class LlmService {
       const json: any = await res.json();
       return (json?.message?.content ?? json?.response ?? '').trim();
     } catch (err) {
-      this.logger.warn(`Chat falhou: ${err instanceof Error ? err.message : 'erro'}`);
+      this.logger.warn(`Chat falhou: ${sanitizeError(err)}`);
       throw err;
     } finally {
       clearTimeout(timer);
@@ -226,9 +393,20 @@ export class LlmService {
 
   /**
    * Transmissão progressiva (streaming) de tokens.
-   * Suporta Ollama (/api/chat NDJSON) e provedores compatíveis com OpenAI (SSE).
+   * Usa a central de IA quando configurada; senão Ollama NDJSON / OpenAI SSE do ambiente.
    */
   async *chatStream(messages: LlmChatMessage[], options: LlmGenerateOptions = {}): AsyncGenerator<string> {
+    const ai = this.ai();
+    if (ai) {
+      const purpose = options.purpose ?? 'chat_general';
+      const resolution = await ai.resolveTool(purpose);
+      if (resolution.configured) {
+        if (!resolution.active) throw new AiUnavailableError('Ferramenta de IA desativada.');
+        if (resolution.candidates.length === 0) throw new AiUnavailableError('Nenhum provedor de IA disponível.');
+        yield* this.centralChatStream(ai, resolution.candidates, purpose, messages, options);
+        return;
+      }
+    }
     const provider = this.resolveProvider(options);
     const timeoutMs = options.timeoutMs ?? this.configuredTimeoutMs ?? 240000;
     await this.acquire();
@@ -265,7 +443,6 @@ export class LlmService {
       if (!res.ok) throw new Error(provider === 'openai' ? `LLM HTTP ${res.status}` : `Ollama HTTP ${res.status}`);
       const body: any = (res as any).body;
       if (!body || typeof body.getReader !== 'function') {
-        // Compatibilidade com respostas JSON simples (sem stream).
         const json: any = await res.json();
         const content =
           provider === 'openai'
@@ -325,12 +502,65 @@ export class LlmService {
         }
       }
     } catch (err) {
-      this.logger.warn(`Chat stream falhou: ${err instanceof Error ? err.message : 'erro'}`);
+      this.logger.warn(`Chat stream falhou: ${sanitizeError(err)}`);
       throw err;
     } finally {
       clearTimeout(timer);
       this.release();
     }
+  }
+
+  private async *centralChatStream(
+    ai: AiProvidersService,
+    candidates: RuntimeCandidate[],
+    purpose: string,
+    messages: LlmChatMessage[],
+    options: LlmGenerateOptions,
+  ): AsyncGenerator<string> {
+    const errors: string[] = [];
+    for (const candidate of candidates) {
+      const started = Date.now();
+      const model = candidate.model ?? options.model ?? '';
+      let emitted = false;
+      await this.acquire();
+      try {
+        const adapter = this.adapterFor(candidate, purpose);
+        const timeoutMs = Math.min(options.timeoutMs ?? candidate.provider.timeoutMs, candidate.provider.timeoutMs || 240000);
+        for await (const token of adapter.chatStream!(candidate.provider, messages, model, timeoutMs)) {
+          emitted = true;
+          yield token;
+        }
+        await ai.recordUsage({
+          providerId: candidate.provider.id,
+          providerName: candidate.provider.name,
+          providerType: candidate.provider.type,
+          purpose,
+          model,
+          latencyMs: Date.now() - started,
+          ok: true,
+        });
+        return;
+      } catch (err) {
+        const message = sanitizeError(err, [candidate.provider.apiKey]);
+        errors.push(message);
+        this.logger.warn(`IA stream (${purpose}) falhou em "${candidate.provider.name}": ${message}`);
+        await ai.recordUsage({
+          providerId: candidate.provider.id,
+          providerName: candidate.provider.name,
+          providerType: candidate.provider.type,
+          purpose,
+          model,
+          latencyMs: Date.now() - started,
+          ok: false,
+          error: message,
+        });
+        if (emitted) throw new AiUnavailableError(`Falha durante a transmissão do provedor de IA: ${message}`);
+      } finally {
+        this.release();
+      }
+    }
+    const reason = errors[errors.length - 1] ? `: ${errors[errors.length - 1]}` : '';
+    throw new AiUnavailableError(`Serviço de IA indisponível no momento${reason}`);
   }
 
   async isAvailable(): Promise<boolean> {
@@ -355,7 +585,30 @@ export class LlmService {
     }
   }
 
+  /** Modelo de embeddings efetivo (central quando configurada; senão env). */
+  async resolveEmbeddingModel(): Promise<string | null> {
+    const ai = this.ai();
+    if (ai) {
+      const resolution = await ai.resolveTool('embeddings');
+      if (resolution.configured) {
+        if (!resolution.active) return null;
+        const first = resolution.candidates.find((c) => !!c.model);
+        return first?.model ?? null;
+      }
+    }
+    return process.env.OLLAMA_EMBED_MODEL?.trim() || null;
+  }
+
   async embed(text: string, model?: string): Promise<number[] | null> {
+    const ai = this.ai();
+    if (ai) {
+      const resolution = await ai.resolveTool('embeddings');
+      if (resolution.configured) {
+        if (!resolution.active) return null;
+        if (resolution.candidates.length === 0) return null;
+        return this.centralEmbed(ai, resolution.candidates, text, model);
+      }
+    }
     const m = model ?? process.env.OLLAMA_EMBED_MODEL;
     if (!m) return null;
     const useOpenAi = this.provider === 'openai' && process.env.LLM_EMBED_PROVIDER === 'openai';
@@ -391,5 +644,66 @@ export class LlmService {
       clearTimeout(timer);
       this.release();
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pesquisa externa (central quando configurada; senão env/SearXNG)
+  // ---------------------------------------------------------------------------
+
+  async webSearchEnabled(): Promise<boolean> {
+    const ai = this.ai();
+    if (ai) {
+      const resolution = await ai.resolveTool('web_search');
+      if (resolution.configured) {
+        return resolution.active && resolution.candidates.length > 0;
+      }
+    }
+    return this.web.enabled();
+  }
+
+  async searchWeb(query: string): Promise<WebSearchResult[]> {
+    const ai = this.ai();
+    if (ai) {
+      const resolution = await ai.resolveTool('web_search');
+      if (resolution.configured) {
+        if (!resolution.active) return [];
+        const errors: string[] = [];
+        for (const candidate of resolution.candidates) {
+          const started = Date.now();
+          const maxResults = this.web.maxResults();
+          try {
+            const adapter = this.adapterFor(candidate, 'web_search');
+            const discovered = await adapter.webSearch!(candidate.provider, query, maxResults, candidate.provider.timeoutMs || 15000);
+            const enriched = await this.web.enrichDiscovered(discovered, maxResults);
+            await ai.recordUsage({
+              providerId: candidate.provider.id,
+              providerName: candidate.provider.name,
+              providerType: candidate.provider.type,
+              purpose: 'web_search',
+              model: null,
+              latencyMs: Date.now() - started,
+              ok: true,
+            });
+            return enriched;
+          } catch (err) {
+            const message = sanitizeError(err, [candidate.provider.apiKey]);
+            errors.push(message);
+            this.logger.warn(`Pesquisa externa falhou em "${candidate.provider.name}": ${message}`);
+            await ai.recordUsage({
+              providerId: candidate.provider.id,
+              providerName: candidate.provider.name,
+              providerType: candidate.provider.type,
+              purpose: 'web_search',
+              model: null,
+              latencyMs: Date.now() - started,
+              ok: false,
+              error: message,
+            });
+          }
+        }
+        return [];
+      }
+    }
+    return this.web.search(query);
   }
 }

@@ -822,10 +822,11 @@ ensure_embed_model() {
 ensure_config() {
   local be="$CONFIG_DIR/backend.env" fe="$CONFIG_DIR/frontend.env"
   if [ ! -f "$be" ]; then
-    local jwt deletion_hmac_key deletion_encryption_key
+    local jwt deletion_hmac_key deletion_encryption_key ai_credentials_key
     jwt="$(openssl rand -hex 32)"
     deletion_hmac_key="$(openssl rand -hex 32)"
     deletion_encryption_key="$(openssl rand -hex 32)"
+    ai_credentials_key="$(openssl rand -hex 32)"
     cat > "$be" <<EOF
 NODE_ENV=production
 HOST=127.0.0.1
@@ -838,6 +839,7 @@ WEB_SEARCH_ENABLED=true
 JWT_SECRET=$jwt
 DELETION_HMAC_KEY=$deletion_hmac_key
 DELETION_ENCRYPTION_KEY=$deletion_encryption_key
+AI_CREDENTIALS_KEY=$ai_credentials_key
 TRIBUTAI_VERSION=$VERSION
 TZ=America/Sao_Paulo
 EOF
@@ -860,6 +862,10 @@ EOF
     fi
     if ! grep -q '^DELETION_ENCRYPTION_KEY=' "$be"; then
       set_env_var "$be" DELETION_ENCRYPTION_KEY "$(openssl rand -hex 32)"
+    fi
+    # Chave de criptografia das API Keys da central de IA (AES-256-GCM).
+    if ! grep -q '^AI_CREDENTIALS_KEY=' "$be"; then
+      set_env_var "$be" AI_CREDENTIALS_KEY "$(openssl rand -hex 32)"
     fi
   fi
   if [ ! -f "$fe" ]; then

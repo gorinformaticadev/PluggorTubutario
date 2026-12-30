@@ -34,6 +34,16 @@ Fluxo RAG: documentos e links (com proteção SSRF) passam pelo Privacy Guard, s
 | `SEARXNG_URL` | vazio | instância SearXNG própria (opcional) |
 | `BRAVE_SEARCH_API_KEY` | vazio | chave Brave Search (opcional) |
 | `TAVILY_API_KEY` | vazio | chave Tavily (opcional) |
+| `AI_CREDENTIALS_KEY` | 64 hex (gerada pelo instalador) | chave AES-256-GCM para criptografar as API Keys da central de IA em repouso; obrigatória para cadastrar provedores |
+| `RAG_TOP_K` | `6` (1-12) | quantidade máxima de trechos recuperados por pergunta (seleção variável por orçamento de contexto) |
+
+## Central de provedores e APIs de IA
+
+- A central administrativa (`/ia`, endpoints `/api/admin/ai/*`) é restrita a `SUPER_ADMIN`.
+- As API Keys são gravadas apenas criptografadas (`apiKeyCiphertext`, AES-256-GCM com `AI_CREDENTIALS_KEY`). As respostas exibem apenas o sufixo (`apiKeyLast4`) e nunca devolvem a chave completa.
+- Logs de consumo, erros e auditoria não guardam chaves; mensagens de erro passam por sanitização antes de serem salvas.
+- Sem configuração na central, o sistema continua usando os provedores das variáveis de ambiente (`LLM_PROVIDER`, `OLLAMA_*`, `WEB_SEARCH_*`). Ao configurar uma ferramenta na central, ela passa a valer imediatamente no chat, inclusive em fallback e limite de consumo.
+- Provedores desativados não recebem chamadas; o orquestrador usa o provedor alternativo/fallback configurado.
 | `LLM_MAX_CONCURRENCY` | `2` (mín. 1) | semáforo LLM |
 | `LLM_MAX_QUEUE` | `10` (mín. 0) | fila do semáforo LLM |
 | `LLM_TIMEOUT_MS` | `60000` generate / `240000` chat | timeout do modelo |
