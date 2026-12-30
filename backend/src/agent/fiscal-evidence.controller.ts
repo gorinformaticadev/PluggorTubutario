@@ -1,4 +1,4 @@
-import { Body, Controller, Post, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
+import { Body, Controller, Header, Post, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import type { RequestLike } from '../auth/auth.types';
@@ -26,6 +26,7 @@ export class FiscalEvidenceController {
   constructor(private readonly investigation: FiscalInvestigationService, private readonly privacy: PrivacyService) {}
 
   @Post()
+  @Header('Cache-Control', 'no-store')
   async search(@Body() dto: FiscalEvidenceDto, @Req() req: RequestLike) {
     const userId = String(req.user?.id ?? '');
     if (!userId) throw new UnauthorizedException('Não autenticado.');
