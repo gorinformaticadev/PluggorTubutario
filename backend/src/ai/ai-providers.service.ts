@@ -649,6 +649,31 @@ export class AiProvidersService {
     return config.chatModel || config.model || null;
   }
 
+  /** Modelos gratuitos (ex.: sufixo ":free" do OpenRouter). */
+  private isFreeModel(name: string): boolean {
+    return /:free$/i.test(String(name ?? '').trim());
+  }
+
+  /**
+   * Escolhe automaticamente modelos ativos do provedor quando a ferramenta não
+   * fixa um modelo. Em chat, quando existem modelos gratuitos (ex.: sufixo
+   * ":free" do OpenRouter), usa só os gratuitos e devolve vários candidatos:
+   * evita HTTP 402 (conta sem créditos) e permite cair para outro gratuito
+   * quando um está com limite temporário (HTTP 429).
+   */
+  private async pickAutoModels(provider: any, kind: 'chat' | 'embedding'): Promise<string[]> {
+    const models = await this.prisma.aiModel.findMany({
+      where: { providerId: provider.id, kind, active: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (models.length === 0) return [];
+    if (kind === 'chat') {
+      const free = models.filter((m: any) => this.isFreeModel(m.name));
+      if (free.length > 0) return free.slice(0, 6).map((m: any) => m.name);
+    }
+    return [models[0].name];
+  }
+
   private async resolveRow(row: any, meta: ToolPurposeMeta, role: 'primary' | 'fallback', out: RuntimeCandidate[]): Promise<void> {
     const allowed = meta.group === 'search' ? ['search'] : meta.group === 'embeddings' ? ['embeddings', 'llm'] : ['llm'];
     const provider = role === 'primary' ? row.primaryProvider : row.fallbackProvider;
@@ -667,19 +692,76 @@ export class AiProvidersService {
       }
       return;
     }
-    let modelName = this.modelNameFor(provider, model, meta);
-    if (!modelName && meta.group !== 'search') {
-      // Sem modelo explícito na ferramenta: usa o primeiro modelo ativo do provedor.
-      const kind = meta.group === 'embeddings' ? 'embedding' : 'chat';
-      const auto = await this.prisma.aiModel.findFirst({
-        where: { providerId: provider.id, kind, active: true },
-        orderBy: { createdAt: 'asc' },
-      });
-      if (auto) modelName = auto.name;
+    const modelName = this.modelNameFor(provider, model, meta);
+    if (modelName) {
+      out.push({ role, provider: this.runtimeOf(provider), model: modelName });
+      return;
     }
-    // Evita candidato sem modelo para provedores que exigem modelo.
-    if (meta.group !== 'search' && !modelName) return;
-    out.push({ role, provider: this.runtimeOf(provider), model: modelName });
+    if (meta.group === 'search') {
+      out.push({ role, provider: this.runtimeOf(provider), model: null });
+      return;
+    }
+    // Sem modelo explícito na ferramenta: escolhe modelos ativos do provedor
+    // (em chat, prioriza os gratuitos quando existirem).
+    const kind = meta.group === 'embeddings' ? 'embedding' : 'chat';
+    const names = await this.pickAutoModels(provider, kind);
+    for (const name of names) {
+      out.push({ role, provider: this.runtimeOf(provider), model: name });
+    }
+  }
+
+  /**
+   * Seleção automática quando a ferramenta não tem configuração explícita:
+   * usa os provedores ativos da central, sempre priorizando APIs externas
+   * (OpenRouter, OpenAI-compatible, Gemini) antes de Ollama local.
+   */
+  private async autoCandidates(meta: ToolPurposeMeta): Promise<RuntimeCandidate[]> {
+    if (meta.group === 'builtin') return [];
+    const categoryAllowed =
+      meta.group === 'llm' ? ['llm'] : meta.group === 'embeddings' ? ['embeddings'] : ['search'];
+    const providers = await this.prisma.aiProvider.findMany({
+      where: { active: true, category: { in: categoryAllowed } },
+      include: { models: { where: { active: true }, orderBy: { createdAt: 'asc' } } },
+      orderBy: { createdAt: 'asc' },
+    });
+    const locality = (type: string) => (type === 'ollama' ? 1 : 0);
+    const ordered = [...providers].sort((a, b) => locality(a.type) - locality(b.type));
+    const candidates: RuntimeCandidate[] = [];
+    for (const provider of ordered) {
+      const adapter = adapterForType(provider.type);
+      if (!adapter) continue;
+      if (meta.group === 'llm' && !adapter.chat) continue;
+      if (meta.group === 'embeddings' && !adapter.embed) continue;
+      if (meta.group === 'search' && !adapter.webSearch) continue;
+      if (await this.isOverLimit(provider)) continue;
+      if (meta.group === 'search') {
+        candidates.push({ role: 'primary', provider: this.runtimeOf(provider), model: null });
+        continue;
+      }
+      const config = this.parseJson(provider.config);
+      if (meta.group === 'embeddings') {
+        const embedName =
+          config.embedModel ||
+          config.embeddingModel ||
+          provider.models.find((m: any) => m.kind === 'embedding')?.name ||
+          null;
+        if (!embedName) continue;
+        candidates.push({ role: 'primary', provider: this.runtimeOf(provider), model: embedName });
+        continue;
+      }
+      const explicitChat = config.chatModel || config.model || null;
+      if (explicitChat) {
+        candidates.push({ role: 'primary', provider: this.runtimeOf(provider), model: explicitChat });
+        continue;
+      }
+      const chatModels = provider.models.filter((m: any) => m.kind === 'chat');
+      const freeChat = chatModels.filter((m: any) => this.isFreeModel(m.name));
+      const chosen = freeChat.length > 0 ? freeChat.slice(0, 6) : chatModels.slice(0, 1);
+      for (const m of chosen) {
+        candidates.push({ role: 'primary', provider: this.runtimeOf(provider), model: m.name });
+      }
+    }
+    return candidates;
   }
 
   async resolveTool(purpose: string): Promise<ToolResolution> {
@@ -691,11 +773,24 @@ export class AiProvidersService {
       where: { purpose },
       include: { primaryProvider: true, primaryModel: true, fallbackProvider: true, fallbackModel: true },
     });
-    if (!row) return { configured: false, active: false, candidates: [] };
+    if (!row) {
+      // Sem configuração explícita: usa a central como padrão (APIs primeiro).
+      const auto = await this.autoCandidates(meta);
+      if (auto.length > 0) return { configured: true, active: true, candidates: auto };
+      return { configured: false, active: false, candidates: [] };
+    }
     if (!row.active) return { configured: true, active: false, candidates: [] };
     const candidates: RuntimeCandidate[] = [];
     await this.resolveRow(row, meta, 'primary', candidates);
     await this.resolveRow(row, meta, 'fallback', candidates);
+    if (candidates.length === 0 && meta.group === 'embeddings') {
+      // Ferramenta de embeddings apontando para provedor sem modelo de embedding
+      // (ex.: provedor de chat): tenta provedores de embeddings da central e,
+      // se não houver, devolve não configurada para usar o Ollama do ambiente.
+      const auto = await this.autoCandidates(meta);
+      if (auto.length > 0) return { configured: true, active: true, candidates: auto };
+      return { configured: false, active: false, candidates: [] };
+    }
     if (purpose !== 'fallback') {
       const fb = await this.prisma.aiToolConfig.findUnique({
         where: { purpose: 'fallback' },

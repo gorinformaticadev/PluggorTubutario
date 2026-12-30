@@ -4,6 +4,8 @@ import { LlmService, LlmChatMessage } from '../llm/llm.service';
 import { expandQueryTerms } from './query-expansion';
 import { WebSearchService } from './web-search.service';
 import { sanitizeError } from '../ai/credential-crypto';
+import { AssistantProfilesService, DEFAULT_PERSONA_PROMPT } from '../ai/assistant-profiles.service';
+import { detectSmallTalk, SMALL_TALK_GUIDE } from '../ai/small-talk';
 
 const CHUNK_SIZE = 700;
 const CHUNK_OVERLAP = 120;
@@ -226,7 +228,24 @@ export class RagService {
   private readonly recentMetrics: SearchMetrics[] = [];
   private indexVersion = 0;
 
+  private profiles: AssistantProfilesService | null = null;
+
   constructor(private readonly prisma: PrismaService, private readonly llm: LlmService) {}
+
+  /** Prompt de personalidade do perfil ativo (salvo localmente no banco). */
+  async personaPrompt(): Promise<string> {
+    try {
+      if (!this.profiles) this.profiles = new AssistantProfilesService(this.prisma);
+      return await this.profiles.activePrompt();
+    } catch {
+      return DEFAULT_PERSONA_PROMPT;
+    }
+  }
+
+  private personaOf(persona?: string | null): string {
+    const value = (persona ?? '').trim();
+    return value || DEFAULT_PERSONA_PROMPT;
+  }
 
   private ollamaUrl(): string {
     return process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
@@ -326,11 +345,12 @@ export class RagService {
       .slice(-2);
   }
 
-  buildContextMessages(question: string, context: SearchResult[], history: ChatTurn[] = []): LlmChatMessage[] {
+  buildContextMessages(question: string, context: SearchResult[], history: ChatTurn[] = [], persona?: string | null): LlmChatMessage[] {
     const excerpts = this.contextExcerpts(context);
     const system = [
-      'Você é o TributAI, assistente de apoio para dúvidas tributárias e sobre sistemas de gestão (GDOOR, Gweb e outros).',
-      'Responda em português do Brasil, de forma clara, objetiva e concreta.',
+      this.personaOf(persona),
+      '',
+      'Responda em português do Brasil de forma natural e acolhedora, seguindo a personalidade definida acima.',
       'Regras obrigatórias:',
       '1. Use SOMENTE as informações dos trechos da base de conhecimento abaixo. Não use conhecimento externo.',
       '2. Cite a fonte de cada afirmação com o número do trecho, no formato [1], [2].',
@@ -362,10 +382,11 @@ export class RagService {
     ];
   }
 
-  buildGeneralMessages(question: string, history: ChatTurn[] = []): LlmChatMessage[] {
+  buildGeneralMessages(question: string, history: ChatTurn[] = [], persona?: string | null): LlmChatMessage[] {
     const system = [
-      'Você é o TributAI, assistente de apoio para dúvidas tributárias e sobre sistemas de gestão.',
-      'Responda em português do Brasil, de forma clara, objetiva e concreta.',
+      this.personaOf(persona),
+      '',
+      'Responda em português do Brasil, de forma clara, objetiva e concreta, seguindo a personalidade definida acima.',
       'A base de conhecimento interna NÃO possui trechos sobre esta pergunta.',
       'Responda usando conhecimento geral do modelo, de forma prudente:',
       '1. Avise em uma frase curta que a resposta é geral e que não há documento cadastrado na base sobre o tema.',
@@ -386,7 +407,7 @@ export class RagService {
     ];
   }
 
-  buildWebMessages(question: string, results: SearchResult[], history: ChatTurn[] = []): LlmChatMessage[] {
+  buildWebMessages(question: string, results: SearchResult[], history: ChatTurn[] = [], persona?: string | null): LlmChatMessage[] {
     const excerpts = results
       .map((r, i) => {
         const url = r.source ? ` | URL: ${r.source}` : '';
@@ -394,8 +415,9 @@ export class RagService {
       })
       .join('\n\n---\n\n');
     const system = [
-      'Você é o TributAI, assistente de apoio para dúvidas tributárias e sistemas de gestão.',
-      'Responda em português do Brasil, de forma clara, objetiva e concreta.',
+      this.personaOf(persona),
+      '',
+      'Responda em português do Brasil, de forma clara, objetiva e concreta, seguindo a personalidade definida acima.',
       'A base de conhecimento interna não possuía a resposta; os trechos abaixo vieram de pesquisa na internet.',
       'Regras obrigatórias:',
       '1. Use SOMENTE os trechos externos abaixo e cite cada afirmação com [W1], [W2], etc.',
@@ -418,40 +440,81 @@ export class RagService {
     ];
   }
 
+  /**
+   * Conversa social curta (cumprimento, agradecimento, identidade, capacidades).
+   * Não consulta base nem internet: responde direto com a personalidade do perfil.
+   */
+  buildDirectMessages(question: string, history: ChatTurn[] = [], persona?: string | null): LlmChatMessage[] {
+    const kind = detectSmallTalk(question) ?? 'greeting';
+    const system = [
+      this.personaOf(persona),
+      '',
+      'Nesta mensagem NÃO faça pesquisa na base de conhecimento nem na internet e não cite fontes.',
+      `Situação: ${SMALL_TALK_GUIDE[kind]}`,
+      'Mantenha a resposta curta e natural, sem listas longas e sem repetir estas instruções.',
+      'Responda em português do Brasil.',
+      '',
+    ].join('\n');
+    const turns = history
+      .filter((h) => (h.role === 'user' || h.role === 'assistant') && h.content.trim())
+      .slice(-6)
+      .map((h) => ({ role: h.role, content: h.content.slice(0, 600) }));
+    return [
+      { role: 'system', content: system },
+      ...turns,
+      { role: 'user', content: question },
+    ] as LlmChatMessage[];
+  }
+
+  /** Prefixo do erro de chat: cita o serviço de IA quando a falha vem da central. */
+  private chatErrorMessage(reason: string): string {
+    const viaCentral = /Serviço de IA indisponível no momento/.test(reason);
+    return viaCentral ? `Erro de comunicação com o serviço de IA: ${reason}` : `Erro de comunicação com o Ollama: ${reason}`;
+  }
+
   private async runChat(messages: LlmChatMessage[], purpose: string, timeoutMs = 240000): Promise<string> {
     try {
-      const reply = await this.llm.chat(messages as any, { model: this.ollamaModel(), timeoutMs, purpose } as any);
+      const reply = await this.llm.chat(messages as any, { timeoutMs, purpose } as any);
       return reply || 'Sem resposta do modelo.';
     } catch (err) {
       const reason = (err as Error).name === 'AbortError' ? 'tempo esgotado' : sanitizeError(err);
-      return `Erro de comunicação com o Ollama: ${reason}`;
+      return this.chatErrorMessage(reason);
     }
   }
 
   /** Chama o modelo de chat com os trechos recuperados da base. */
-  async generate(question: string, context: SearchResult[], history: ChatTurn[] = []): Promise<string> {
+  async generate(question: string, context: SearchResult[], history: ChatTurn[] = [], persona?: string | null): Promise<string> {
     if (context.length === 0) {
       return NO_INFO_REPLY;
     }
-    return this.runChat(this.buildContextMessages(question, context, history), 'chat_base');
+    const prompt = persona ?? (await this.personaPrompt());
+    return this.runChat(this.buildContextMessages(question, context, history, prompt), 'chat_base');
   }
 
   /** Resposta usando conhecimento geral (sem documento cadastrado). */
-  async generateGeneral(question: string, history: ChatTurn[] = []): Promise<string> {
-    return this.runChat(this.buildGeneralMessages(question, history), 'chat_general');
+  async generateGeneral(question: string, history: ChatTurn[] = [], persona?: string | null): Promise<string> {
+    const prompt = persona ?? (await this.personaPrompt());
+    return this.runChat(this.buildGeneralMessages(question, history, prompt), 'chat_general');
+  }
+
+  /** Resposta direta para conversa social (sem busca na base ou na web). */
+  async generateDirect(question: string, history: ChatTurn[] = [], persona?: string | null): Promise<string> {
+    const prompt = persona ?? (await this.personaPrompt());
+    return this.runChat(this.buildDirectMessages(question, history, prompt), 'chat_general');
   }
 
   /** Resposta usando trechos de pesquisa web, com comparação de fontes. */
-  async generateFromWeb(question: string, results: SearchResult[], history: ChatTurn[] = []): Promise<string> {
+  async generateFromWeb(question: string, results: SearchResult[], history: ChatTurn[] = [], persona?: string | null): Promise<string> {
     if (results.length === 0) {
-      return this.generateGeneral(question, history);
+      return this.generateGeneral(question, history, persona);
     }
-    return this.runChat(this.buildWebMessages(question, results, history), 'chat_web');
+    const prompt = persona ?? (await this.personaPrompt());
+    return this.runChat(this.buildWebMessages(question, results, history, prompt), 'chat_web');
   }
 
   /** Transmissão progressiva de tokens a partir das mensagens montadas. */
   async *streamReply(messages: LlmChatMessage[], purpose: string = 'chat_base'): AsyncGenerator<string> {
-    const stream = this.llm.chatStream?.(messages as any, { model: this.ollamaModel(), timeoutMs: 240000, purpose } as any);
+    const stream = this.llm.chatStream?.(messages as any, { timeoutMs: 240000, purpose } as any);
     if (!stream) {
       yield await this.runChat(messages, purpose);
       return;
@@ -462,7 +525,7 @@ export class RagService {
       }
     } catch (err) {
       const reason = (err as Error).name === 'AbortError' ? 'tempo esgotado' : sanitizeError(err);
-      yield `\nErro de comunicação com o Ollama: ${reason}`;
+      yield `\n${this.chatErrorMessage(reason)}`;
     }
   }
 

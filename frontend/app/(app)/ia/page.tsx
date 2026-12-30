@@ -1,5 +1,6 @@
 import { redirect } from 'next/navigation';
 import AiIntegrationsManager from '@/components/AiIntegrationsManager';
+import AssistantProfilesManager from '@/components/AssistantProfilesManager';
 import { getMe } from '@/lib/api';
 
 export const dynamic = 'force-dynamic';
@@ -27,6 +28,7 @@ export default async function AiIntegrationsPage() {
         </p>
       </div>
       <AiIntegrationsManager />
+      <AssistantProfilesManager />
     </main>
   );
 }

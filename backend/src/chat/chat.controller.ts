@@ -20,6 +20,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { OrganizationsService } from '../organizations/organizations.service';
 import { PrivacyService } from '../privacy/privacy.service';
 import { ProposalsService } from '../proposals/proposals.service';
+import { detectSmallTalk } from '../ai/small-talk';
 
 const NO_CONTEXT_REPLY =
   'Não encontrei informações sobre isso na base de conhecimento cadastrada. ' +
@@ -42,7 +43,7 @@ class ChatDto {
   orgId?: string;
 }
 
-type AnswerMode = 'base' | 'web' | 'general' | 'none';
+type AnswerMode = 'base' | 'web' | 'general' | 'direct' | 'none';
 
 @Controller('chat')
 @UseGuards(AuthGuard)
@@ -165,6 +166,10 @@ export class ChatController {
     if (!this.proposals || (mode !== 'web' && mode !== 'general')) {
       return undefined;
     }
+    // Conversa social não deve gerar proposta de conhecimento.
+    if (detectSmallTalk(safeMessage)) {
+      return undefined;
+    }
     try {
       const created = await this.proposals.create({
         userId,
@@ -183,24 +188,45 @@ export class ChatController {
     }
   }
 
+  /** Personalidade ativa (perfil salvo localmente). */
+  private async loadPersona(): Promise<string | undefined> {
+    const rag: any = this.rag;
+    if (typeof rag?.personaPrompt !== 'function') return undefined;
+    try {
+      return await rag.personaPrompt();
+    } catch {
+      return undefined;
+    }
+  }
+
   private async produceText(
     safeMessage: string,
     history: ChatTurn[],
     context: SearchResult[],
     webResults: SearchResult[],
     mode: AnswerMode,
+    persona?: string,
   ): Promise<string> {
+    if (mode === 'direct') {
+      if (typeof (this.rag as any).generateDirect === 'function') {
+        return this.rag.generateDirect(safeMessage, history, persona);
+      }
+      if (typeof (this.rag as any).generateGeneral === 'function') {
+        return this.rag.generateGeneral(safeMessage, history, persona);
+      }
+      return NO_CONTEXT_REPLY;
+    }
     if (mode === 'base' && context.length > 0) {
-      return this.rag.generate(safeMessage, context, history);
+      return this.rag.generate(safeMessage, context, history, persona);
     }
     if (mode === 'web' && webResults.length > 0) {
       if (typeof (this.rag as any).generateFromWeb === 'function') {
-        return this.rag.generateFromWeb(safeMessage, webResults, history);
+        return this.rag.generateFromWeb(safeMessage, webResults, history, persona);
       }
-      return this.rag.generate(safeMessage, webResults, history);
+      return this.rag.generate(safeMessage, webResults, history, persona);
     }
     if (mode === 'general' && typeof (this.rag as any).generateGeneral === 'function') {
-      return this.rag.generateGeneral(safeMessage, history);
+      return this.rag.generateGeneral(safeMessage, history, persona);
     }
     return NO_CONTEXT_REPLY;
   }
@@ -238,8 +264,12 @@ export class ChatController {
     const safeMessage = this.privacy.mask(dto.message).masked;
     const { conversationId, history, effectiveOrgId } = await this.prepareConversation(dto, userId, safeMessage);
 
-    const { context, webResults, mode } = await this.resolveAnswer(safeMessage, history, effectiveOrgId);
-    const rawReply = await this.produceText(safeMessage, history, context, webResults, mode);
+    const persona = await this.loadPersona();
+    const smallTalk = detectSmallTalk(safeMessage);
+    const { context, webResults, mode } = smallTalk
+      ? { context: [] as SearchResult[], webResults: [] as SearchResult[], mode: 'direct' as AnswerMode }
+      : await this.resolveAnswer(safeMessage, history, effectiveOrgId);
+    const rawReply = await this.produceText(safeMessage, history, context, webResults, mode, persona);
     const reply = this.privacy.mask(rawReply).masked;
     const sources = this.mapSources(context, webResults);
 
@@ -282,18 +312,26 @@ export class ChatController {
       const { conversationId, history, effectiveOrgId } = await this.prepareConversation(dto, userId, safeMessage);
       writeEvent('meta', { conversationId });
 
-      const { context, webResults, mode } = await this.resolveAnswer(safeMessage, history, effectiveOrgId);
+      const persona = await this.loadPersona();
+      const smallTalk = detectSmallTalk(safeMessage);
+      const { context, webResults, mode } = smallTalk
+        ? { context: [] as SearchResult[], webResults: [] as SearchResult[], mode: 'direct' as AnswerMode }
+        : await this.resolveAnswer(safeMessage, history, effectiveOrgId);
       const sources = this.mapSources(context, webResults);
       writeEvent('sources', { sources, mode });
 
       let rawReply = '';
-      const usingStream = typeof (this.rag as any).streamReply === 'function';
+      const ragAny: any = this.rag;
+      const usingStream = typeof ragAny.streamReply === 'function';
       if (usingStream) {
         let messages: any[] | null = null;
-        if (mode === 'base') messages = this.rag.buildContextMessages(safeMessage, context, history);
-        else if (mode === 'web') messages = this.rag.buildWebMessages(safeMessage, webResults, history);
-        else if (mode === 'general') messages = this.rag.buildGeneralMessages(safeMessage, history);
-        if (messages) {
+        if (mode === 'base') messages = this.rag.buildContextMessages(safeMessage, context, history, persona);
+        else if (mode === 'web') messages = this.rag.buildWebMessages(safeMessage, webResults, history, persona);
+        else if (mode === 'general') messages = this.rag.buildGeneralMessages(safeMessage, history, persona);
+        else if (mode === 'direct' && typeof ragAny.buildDirectMessages === 'function') {
+          messages = ragAny.buildDirectMessages(safeMessage, history, persona);
+        }
+        if (messages && messages.length > 0) {
           const purpose = mode === 'base' ? 'chat_base' : mode === 'web' ? 'chat_web' : 'chat_general';
           for await (const token of this.rag.streamReply(messages, purpose)) {
             rawReply += token;
@@ -302,7 +340,7 @@ export class ChatController {
         }
       }
       if (!rawReply) {
-        const text = await this.produceText(safeMessage, history, context, webResults, mode);
+        const text = await this.produceText(safeMessage, history, context, webResults, mode, persona);
         rawReply = text;
         writeEvent('token', { token: this.privacy.mask(text).masked });
       }
