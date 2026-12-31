@@ -26,6 +26,14 @@ export class AgentKnowledgeAdminController {
   async revoke(@Param('agentId') agentId: string, @Body() dto: RevokeKnowledgeDto, @Req() req: RequestLike) {
     const userId = String(req.user?.id ?? '');
     if (!userId) throw new ForbiddenException('Acesso negado.');
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { role: true, active: true } });
+    if (user?.active && user.role === 'SUPER_ADMIN') {
+      const org = await this.prisma.organization.findUnique({ where: { id: dto.orgId }, select: { status: true } });
+      if (org?.status !== 'active') throw new ForbiddenException('Acesso negado.');
+      if (!(await this.agents.resolveAgent(agentId))) throw new BadRequestException('Agente inexistente.');
+      await this.knowledge.revokeDocument(agentId, dto.orgId, dto.documentId);
+      return { ok: true };
+    }
     const member = await this.prisma.membership.findFirst({ where: { userId, orgId: dto.orgId, active: true, role: { in: ['ADMIN', 'SUPER_ADMIN'] }, org: { status: 'active' } } });
     if (!member) throw new ForbiddenException('Acesso negado.');
     if (!(await this.agents.resolveAgent(agentId))) throw new BadRequestException('Agente inexistente.');

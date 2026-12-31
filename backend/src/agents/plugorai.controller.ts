@@ -1,5 +1,5 @@
-import { Body, Controller, Get, Header, Param, Post, Req, UnauthorizedException, ForbiddenException, BadRequestException, UseGuards } from '@nestjs/common';
-import { IsArray, IsBoolean, IsString, MaxLength, MinLength } from 'class-validator';
+import { Body, Controller, Delete, Get, Header, Param, Post, Query, Req, UnauthorizedException, ForbiddenException, BadRequestException, UseGuards } from '@nestjs/common';
+import { IsArray, IsBoolean, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import type { RequestLike } from '../auth/auth.types';
 import { PrismaService } from '../prisma/prisma.service';
@@ -10,12 +10,17 @@ import { PrismaAgentRepository } from './prisma-agent-repository';
 import { AgentAuthorizationGate } from './agent-authorization-gate';
 import { createAgentKnowledgeStore, type AgentKnowledgeStore } from './agent-knowledge-storage';
 import { PlugorAiEngine } from './plugorai-engine';
+import { ScopedAgentConversations, type AgentConversationScope } from './scoped-agent-conversations';
+import { createAgentToolGateway } from './agent-tool-registry';
 import type { AgentDefinition } from './agent-catalog';
 import type { AgentAction } from './agent-access-policy';
 
 class AgentChatDto {
   @IsString() @MinLength(1) @MaxLength(8000) question!: string;
   @IsString() @MinLength(1) @MaxLength(100) orgId!: string;
+  @IsOptional() @IsBoolean() allowWebSearch?: boolean;
+  @IsOptional() @IsBoolean() allowTools?: boolean;
+  @IsOptional() @IsString() @MaxLength(100) conversationId?: string;
 }
 class AgentUpsertDto {
   @IsString() @MinLength(2) @MaxLength(64) id!: string;
@@ -45,11 +50,13 @@ export class PlugorAiController {
   private readonly gate: AgentAuthorizationGate;
   private readonly knowledge: AgentKnowledgeStore;
   private readonly engine: PlugorAiEngine;
-  constructor(private readonly prisma: PrismaService, rag: RagService, llm: LlmService, privacy: PrivacyService) {
+  private readonly conversations: ScopedAgentConversations;
+  constructor(private readonly prisma: PrismaService, rag: RagService, llm: LlmService, private readonly privacy: PrivacyService) {
     this.repository = new PrismaAgentRepository(prisma);
     this.gate = new AgentAuthorizationGate(this.repository);
     this.knowledge = createAgentKnowledgeStore(prisma);
-    this.engine = new PlugorAiEngine(this.gate, rag, llm, privacy, this.knowledge);
+    this.engine = new PlugorAiEngine(this.gate, rag, llm, privacy, this.knowledge, createAgentToolGateway(prisma, rag, privacy));
+    this.conversations = new ScopedAgentConversations(prisma);
   }
   private userId(req: RequestLike): string {
     const id = String(req.user?.id ?? '');
@@ -57,8 +64,58 @@ export class PlugorAiController {
     return id;
   }
   private async assertAdmin(userId: string, orgId: string): Promise<void> {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { role: true, active: true } });
+    if (user?.active && user.role === 'SUPER_ADMIN') {
+      const org = await this.prisma.organization.findUnique({ where: { id: orgId }, select: { status: true } });
+      if (org?.status === 'active') return;
+      throw new ForbiddenException('Organização indisponível.');
+    }
     const membership = await this.prisma.membership.findFirst({ where: { userId, orgId, active: true, role: { in: ['ADMIN', 'SUPER_ADMIN'] }, org: { status: 'active' } } });
     if (!membership) throw new ForbiddenException('Administração não autorizada.');
+  }
+  private async authorizeChat(userId: string, orgId: string, agentId: string): Promise<AgentConversationScope> {
+    const scope = { principalType: 'user' as const, principalId: userId, orgId, agentId };
+    await this.gate.assertAllowed({ ...scope, action: 'chat' });
+    return scope;
+  }
+  private async memoryContext(userId: string, orgId: string): Promise<string[]> {
+    const now = new Date();
+    const [personal, organizational] = await Promise.all([
+      this.prisma.userMemory.findMany({
+        where: {
+          ownerUserId: userId,
+          status: 'active',
+          sensitivity: 'normal',
+          deletedAt: null,
+          OR: [{ originOrgId: null }, { originOrgId: orgId }],
+          AND: [
+            { validFrom: { lte: now } },
+            { OR: [{ validUntil: null }, { validUntil: { gte: now } }] },
+            { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+          ],
+        },
+        orderBy: [{ importance: 'desc' }, { updatedAt: 'desc' }],
+        take: 5,
+        select: { title: true, content: true },
+      }),
+      this.prisma.organizationMemory.findMany({
+        where: { orgId, status: 'active', deletedAt: null },
+        orderBy: { updatedAt: 'desc' },
+        take: 5,
+        select: { title: true, content: true },
+      }),
+    ]);
+    let remaining = 4000;
+    const output: string[] = [];
+    for (const [scope, rows] of [['Pessoal', personal], ['Organizacional', organizational]] as const) {
+      for (const memory of rows) {
+        if (remaining <= 0) break;
+        const text = `${scope}: ${memory.title ? `${memory.title} - ` : ''}${memory.content}`.slice(0, Math.min(600, remaining));
+        output.push(text);
+        remaining -= text.length;
+      }
+    }
+    return output;
   }
   @Get(':orgId')
   @Header('Cache-Control', 'no-store')
@@ -67,14 +124,88 @@ export class PlugorAiController {
     await this.repository.assertPrincipalOrganization({ principalType: 'user', principalId: userId, orgId, agentId: '', action: 'chat' });
     const accessible: AgentDefinition[] = [];
     for (const agent of await this.repository.listAgents()) {
-      try { await this.gate.assertAllowed({ principalType: 'user', principalId: userId, orgId, agentId: agent.id, action: 'chat' }); accessible.push(agent); } catch { /* deny */ }
+      if (await this.gate.hasAccess({ principalType: 'user', principalId: userId, orgId, agentId: agent.id, action: 'chat' })) {
+        accessible.push(agent);
+      }
     }
     return { agents: accessible };
+  }
+  @Get(':orgId/manage')
+  @Header('Cache-Control', 'no-store')
+  async management(@Param('orgId') orgId: string, @Req() req: RequestLike) {
+    await this.assertAdmin(this.userId(req), orgId);
+    const agents = await this.repository.listAgents();
+    const [grants, documents, members, assignments] = await Promise.all([
+      this.repository.listGrants(orgId),
+      this.prisma.document.findMany({
+        where: { status: 'ready', OR: [{ orgId: null }, { orgId }] },
+        orderBy: { title: 'asc' },
+        take: 500,
+        select: { id: true, orgId: true, title: true },
+      }),
+      this.prisma.membership.findMany({
+        where: { orgId, active: true, org: { status: 'active' }, user: { active: true } },
+        orderBy: { userId: 'asc' },
+        take: 500,
+        select: { userId: true, role: true },
+      }),
+      Promise.all(agents.map(async (agent) => ({
+        agentId: agent.id,
+        documents: await this.knowledge.listAssignments(agent.id, orgId),
+      }))),
+    ]);
+    return { agents, grants, documents, members, assignments };
   }
   @Post(':agentId/chat')
   @Header('Cache-Control', 'no-store')
   async chat(@Param('agentId') agentId: string, @Body() dto: AgentChatDto, @Req() req: RequestLike) {
-    return this.engine.answer({ access: { principalType: 'user', principalId: this.userId(req), orgId: dto.orgId, agentId, action: 'chat' }, question: dto.question });
+    const userId = this.userId(req);
+    const scope = await this.authorizeChat(userId, dto.orgId, agentId);
+    const maskedQuestion = this.privacy.mask(dto.question).masked.trim();
+    if (!maskedQuestion) throw new BadRequestException('Informe uma pergunta.');
+    const conversation = await this.conversations.open(scope, dto.conversationId, maskedQuestion);
+    await this.conversations.addUserMessage(conversation.id, maskedQuestion);
+    const memory = await this.memoryContext(userId, dto.orgId);
+    const answer = await this.engine.answer({
+      access: { ...scope, action: 'chat' },
+      question: dto.question,
+      allowWebSearch: dto.allowWebSearch === true,
+      allowTools: dto.allowTools === true,
+      history: conversation.history,
+      memory,
+    });
+    await this.conversations.addAnswer(conversation.id, answer);
+    return { ...answer, conversationId: conversation.id };
+  }
+  @Get(':agentId/conversations')
+  @Header('Cache-Control', 'no-store')
+  async listConversations(@Param('agentId') agentId: string, @Query('orgId') orgId: string, @Req() req: RequestLike) {
+    const scope = await this.authorizeChat(this.userId(req), orgId, agentId);
+    return { conversations: await this.conversations.list(scope) };
+  }
+  @Get(':agentId/conversations/:conversationId')
+  @Header('Cache-Control', 'no-store')
+  async readConversation(
+    @Param('agentId') agentId: string,
+    @Param('conversationId') conversationId: string,
+    @Query('orgId') orgId: string,
+    @Req() req: RequestLike,
+  ) {
+    const scope = await this.authorizeChat(this.userId(req), orgId, agentId);
+    return this.conversations.read(scope, conversationId);
+  }
+  @Delete(':agentId/conversations/:conversationId')
+  @Header('Cache-Control', 'no-store')
+  async deleteConversation(
+    @Param('agentId') agentId: string,
+    @Param('conversationId') conversationId: string,
+    @Query('orgId') orgId: string,
+    @Req() req: RequestLike,
+  ) {
+    const userId = this.userId(req);
+    const scope: AgentConversationScope = { principalType: 'user', principalId: userId, orgId, agentId };
+    await this.repository.assertPrincipalOrganization({ ...scope, action: 'chat' });
+    return { deleted: await this.conversations.delete(scope, conversationId) };
   }
   @Post(':orgId/manage')
   async saveAgent(@Param('orgId') orgId: string, @Body() dto: AgentUpsertDto, @Req() req: RequestLike) {

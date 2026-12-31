@@ -48,4 +48,24 @@ export class NormalizedApplicationCredentials {
     const count = await this.prisma.$executeRaw`UPDATE "PlugorApplicationCredential" SET "active" = ${false} WHERE "id" = ${id} AND "orgId" = ${orgId} AND "active" = ${true}`;
     return count > 0;
   }
+
+  async list(orgId: string): Promise<{ id: string; applicationId: string; active: boolean; expiresAt: string | null }[]> {
+    if (!orgId) throw new Error('Invalid organization');
+    const rows = await this.prisma.$queryRaw<Array<Pick<CredentialRow, 'id' | 'applicationId' | 'active' | 'expiresAt'>>>`
+      SELECT "id", "applicationId", "active", "expiresAt"
+      FROM "PlugorApplicationCredential" WHERE "orgId" = ${orgId}
+      ORDER BY "createdAt" DESC LIMIT 500
+    `;
+    return rows.flatMap((row) => {
+      if (!row.id || !row.applicationId) return [];
+      const expiresAt = row.expiresAt === null ? null : new Date(row.expiresAt);
+      if (expiresAt && !Number.isFinite(expiresAt.getTime())) return [];
+      return [{
+        id: row.id,
+        applicationId: row.applicationId,
+        active: row.active === true || row.active === 1,
+        expiresAt: expiresAt?.toISOString() ?? null,
+      }];
+    });
+  }
 }

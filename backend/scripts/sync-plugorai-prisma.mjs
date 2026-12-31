@@ -18,6 +18,7 @@ model PlugorAgent {
   updatedAt        DateTime @updatedAt
   grants           PlugorAgentGrant[]
   documents        PlugorAgentDocument[]
+  conversations    PlugorAgentConversation[]
 }
 
 model PlugorAgentGrant {
@@ -62,6 +63,54 @@ model PlugorAgentDocument {
   @@index([orgId, agentId])
 }
 `;
+const usageCounterModel = `
+// Distributed per-credential request quotas.
+model PlugorUsageCounter {
+  scopeId       String
+  windowType    String
+  windowStart   DateTime
+  requestCount  Int      @default(0)
+
+  @@unique([scopeId, windowType, windowStart])
+  @@index([windowStart])
+}
+`;
+const conversationModels = `
+// Agent conversations are isolated by authenticated principal and organization.
+model PlugorAgentConversation {
+  id            String   @id @default(cuid())
+  principalType String
+  principalId   String
+  orgId         String
+  agentId       String
+  userId        String?
+  title         String
+  messageCount  Int      @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  organization  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  agent         PlugorAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  user          User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages      PlugorAgentMessage[]
+
+  @@index([principalType, principalId, orgId, agentId, updatedAt], map: "PlugorAgentConversation_scope_updatedAt_idx")
+  @@index([userId])
+}
+
+model PlugorAgentMessage {
+  id             String   @id @default(cuid())
+  conversationId String
+  position       Int
+  role           String
+  content        String
+  sources        String?
+  createdAt      DateTime @default(now())
+  conversation   PlugorAgentConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, position])
+}
+
+`;
 
 /** Pure transform; refuses partially applied schemas instead of silently corrupting them. */
 export function synchronizeSchema(source) {
@@ -76,6 +125,30 @@ export function synchronizeSchema(source) {
     output = output.replace(documentMatch[0], replacement);
   }
   if (existing.length === 0) output = output.trimEnd() + '\n' + models;
+  if (!/\bmodel\s+PlugorUsageCounter\s*\{/.test(output)) output = output.trimEnd() + '\n' + usageCounterModel;
+  const conversationNames = ['PlugorAgentConversation', 'PlugorAgentMessage'];
+  const existingConversations = conversationNames.filter((name) => new RegExp(`\\bmodel\\s+${name}\\s*\\{`).test(output));
+  if (existingConversations.length > 0 && existingConversations.length !== conversationNames.length) {
+    throw new Error('Partially synchronized conversation schema');
+  }
+  if (existingConversations.length === 0) output = output.trimEnd() + '\n' + conversationModels;
+  const relations = [
+    ['User', 'plugorAgentConversations PlugorAgentConversation[]'],
+    ['Organization', 'plugorAgentConversations PlugorAgentConversation[]'],
+    ['PlugorAgent', 'conversations PlugorAgentConversation[]'],
+    ['PlugorAgentConversation', 'userId String?'],
+    ['PlugorAgentConversation', 'organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)'],
+    ['PlugorAgentConversation', 'agent PlugorAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)'],
+    ['PlugorAgentConversation', 'user User? @relation(fields: [userId], references: [id], onDelete: Cascade)'],
+  ];
+  for (const [model, field] of relations) {
+    const fieldName = field.split(' ')[0];
+    const modelMatch = new RegExp(`model ${model}\\s*\\{[\\s\\S]*?\\n\\}`).exec(output);
+    if (!modelMatch) throw new Error(`Model ${model} not found`);
+    if (!new RegExp(`\\b${fieldName}\\s+`).test(modelMatch[0])) {
+      output = output.replace(modelMatch[0], modelMatch[0].replace(/\n\}$/, `\n  ${field}\n}`));
+    }
+  }
   return output;
 }
 

@@ -62,6 +62,25 @@ export class NormalizedAgentRepository implements AgentAuthorizationRepository {
     });
   }
 
+  async listGrants(orgId: string): Promise<AgentGrant[]> {
+    if (!orgId) throw new Error('Invalid organization');
+    const rows = await this.prisma.$queryRaw<GrantRow[]>`SELECT * FROM "PlugorAgentGrant" WHERE "orgId" = ${orgId}`;
+    return rows.flatMap((row) => {
+      const parsed = parseStringArray(row.actions);
+      if ((row.principalType !== 'user' && row.principalType !== 'application') ||
+          !row.principalId || row.orgId !== orgId || !idPattern.test(row.agentId) ||
+          !parsed || !parsed.every((action) => actions.includes(action as AgentAction))) return [];
+      return [{
+        principalType: row.principalType,
+        principalId: row.principalId,
+        orgId: row.orgId,
+        agentId: row.agentId,
+        actions: parsed as AgentAction[],
+        active: Boolean(row.active),
+      }];
+    });
+  }
+
   async assertPrincipalOrganization(request: AgentAccessRequest): Promise<void> {
     if (request.principalType !== 'user') throw new Error('Application credential validation required');
     const member = await this.prisma.membership.findFirst({ where: { userId: request.principalId, orgId: request.orgId, active: true, org: { status: 'active' } } });

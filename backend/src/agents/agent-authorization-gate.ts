@@ -21,4 +21,14 @@ export class AgentAuthorizationGate {
     if (!canAccessAgent(request, agent, grants)) throw new Error('Access denied');
     return agent!;
   }
+
+  async hasAccess(request: AgentAccessRequest): Promise<boolean> {
+    try {
+      await this.assertAllowed(request);
+      return true;
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Access denied') return false;
+      throw error;
+    }
+  }
 }

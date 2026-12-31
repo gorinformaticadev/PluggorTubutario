@@ -8,7 +8,7 @@ Atualizado em 31/12/2026. **Documento de transferência entre dispositivos e con
 - PR de entrega: https://<scrubbed-url-domain>/gorinformaticadev/PluggorTubutario/pull/3
 - Branch: `feat/plugorai-multiagent-foundation`; base `main`.
 - Plataforma genérica: **PlugorAi**. Primeiro agente especializado: **TributAi**.
-- HEAD observado no início desta retomada: `a7053f69faf156afcfd32d80c49ddf7fc3fc5c32` (`docs(plugorai): add portable handoff report and continuation instructions`).
+- HEAD observado no início desta retomada: `a7053f69faf156afcfd32d80c49ddf7fc3fc5c32`; consulte o HEAD real da PR para commits posteriores.
 - Estado: desenvolvimento incompleto, PR Draft, sem merge ou deploy confirmado.
 
 ## Objetivo e decisões do usuário
@@ -29,26 +29,31 @@ Construir um núcleo reutilizável de agentes inteligentes independente de tribu
 - `backend/prisma/migrations/20261231000000_plugorai_normalized_core/` e variante PostgreSQL: migrações aditivas para as quatro tabelas normalizadas.
 - Nesta retomada, os dois schemas Prisma foram sincronizados e validados, ambos os clientes foram gerados, o build passou e os 61 testes PlugorAi passaram.
 - A migração SQLite foi executada apenas em banco em memória, confirmando quatro tabelas e três FKs. Não houve aplicação em banco persistente, teste PostgreSQL ou backfill.
-- `backend/scripts/backfill-plugorai.mjs` continua dry-run por padrão e **não foi executado**; modo `normalized` permanece opt-in e não foi ativado.
+- `backend/scripts/backfill-plugorai.mjs` continua dry-run por padrão; testes automatizados aplicaram-no apenas em SQLite descartável e verificaram repetição segura e preservação dos `Setting`. O script não foi executado em banco de aplicação; modo `normalized` permanece opt-in e não foi ativado.
+- Nesta continuação, foi adicionada a tela `/agentes` com chat, concessões de usuários/aplicações, ACL de documentos e emissão/revogação de credenciais.
+- O chat PlugorAi agora armazena histórico por usuário/aplicação + organização + agente, admite pesquisa web/ferramentas somente com opt-in por pergunta, e passa respostas citadas por verificação semântica fail-closed. Também injeta até cinco memórias pessoais e cinco organizacionais elegíveis como contexto não factual, sempre mascaradas e explicitamente excluídas como evidência.
+- Há cotas distribuídas por aplicação em janelas de minuto/dia, persistidas em `PlugorUsageCounter`; os limites configuráveis são `PLUGORAI_RATE_LIMIT_PER_MINUTE` e `PLUGORAI_DAILY_REQUEST_LIMIT`.
+- Foram adicionadas migrações SQLite/PostgreSQL para contadores e conversas isoladas. Verificação local do deploy de todas as migrações SQLite em banco descartável e testes automatizados do backfill ocorreram nesta retomada. PostgreSQL para as novas migrações depende do check disparado no próximo push.
+- Validação mais recente deste worktree: build backend, build frontend e todos os testes locais executáveis passaram; `npm test` reportou 242 aprovados, 0 falhas e 45 testes de PostgreSQL/HTTP ignorados por dependerem do ambiente PostgreSQL configurado. Os dois schemas Prisma validaram e os clientes foram gerados.
+- `prisma migrate deploy` aplicou todas as 18 migrações em SQLite descartável; a verificação confirmou sete tabelas PlugorAi, duas estruturas de índice de quota e três FKs de conversa. O arquivo descartável foi removido.
+- Estado remoto consultado antes deste marco: PR #3 aberta e Draft, sem merge; HEAD remoto ainda `f3cd026b49a5d8034f900ba4b037505d54595a6b`. As alterações descritas aqui são locais até serem enviadas e passarem pela CI.
 
 ## Pendente (não afirmar concluído)
 
-1. Aplicar as migrações SQLite e PostgreSQL em bases descartáveis e validar estrutura, índices, FKs e tipos; SQLite foi verificado apenas em memória.
-2. Executar dry-run do backfill e, em base descartável, validar contagens, dados, hashes e revogações antes de considerar ativar `normalized`.
-3. Revisar integração integral dos controladores, isolamento e grants, inclusive fluxo externo e usuário.
-4. Interface visual de administração de agentes, usuários, ferramentas, bases e aplicações.
-5. Integração do chat principal, memória contextual segregada por agente/usuário/organização e ciclo de planejamento.
-6. Ferramentas concretas, pesquisa web segura, seleção autônoma com autorização e limites.
-7. Rate limiting distribuído, cotas de consumo e observabilidade robusta.
-8. Verificação semântica das evidências e avaliação de respostas.
-9. Testes PostgreSQL/SQLite persistentes, segurança, homologação e revisão final da PR. Build e testes PlugorAi locais passaram nesta retomada; isso não certifica prontidão para merge.
+1. Verificar o check PostgreSQL da PR após o próximo push; CI anterior validou migrations/testes PostgreSQL, antes das migrações mais recentes de conversas e quotas.
+2. Executar backfill em uma base descartável migrada e verificar mapeamentos de documentos/escopos, contagens, hashes, grants desativados e dados rejeitados; os testes automatizados usam SQLite isolado.
+3. Revisar segurança e integração end-to-end em ambas as bases, incluindo o novo painel e fluxos de chat externo/interno.
+4. Expandir a UI administrativa para membros por nome, políticas/cotas ajustáveis e administração completa de ferramentas; os limites atuais são variáveis de ambiente e o executor continua somente leitura.
+5. Avaliar relevância de recuperação das memórias por agente e revisar a experiência de gestão já existente; a integração atual é limitada às memórias ativas, não sensíveis, do usuário e da organização autenticada, e jamais as usa como evidência factual.
+6. Avaliar semanticamente o verificador contra conjunto de casos tributários rotulados; a validação atual exige uma segunda chamada LLM e falha fechada, mas não certifica correção jurídica.
+7. Homologação local real com provedores/modelos configurados, revisão final e decisão de rollout. Nenhum deploy ou ativação de `normalized` está autorizado.
 
 ## Procedimento de retomada em outro computador ou conversa
 
 1. Na primeira resposta, **entregar ao usuário um relatório**: objetivo, estado confirmado da PR, último commit, o que já foi implementado, pendências e próximo passo. Não afirmar que a IA lembra automaticamente de outra conversa.
 2. Ler este arquivo no HEAD da branch e consultar a PR #3, seus commits, diff e checks. Se houver divergência, o código e a PR mais recentes prevalecem; atualizar este relatório.
 3. Trabalhar exclusivamente na branch `feat/plugorai-multiagent-foundation`; preservar `main`. Antes de editar, ler os arquivos relevantes. Não duplicar componentes existentes.
-4. Próximo trabalho recomendado: validar ambas as migrações em bancos descartáveis, executar e conferir o dry-run do backfill e então corrigir eventuais incompatibilidades da persistência normalizada.
+4. Próximo trabalho recomendado: validar as migrações PostgreSQL mais recentes na CI e conferir o backfill numa base descartável migrada, sem ativar `normalized`.
 5. Fazer commits rastreáveis na mesma branch/PR. Relatar SHA real, alterações, testes efetivamente realizados ou não e pendências. Não declarar funcionalidade pronta sem build/testes.
 6. Após completar implementação, preparar roteiro para o agente local executar testes finais e devolver resultados; corrigir falhas antes de pedir merge.
 

@@ -69,6 +69,41 @@ export class PrismaAgentRepository implements AgentAuthorizationRepository {
     const grant = row ? parseGrant(row.value, request) : undefined;
     return grant ? [grant] : [];
   }
+  async listGrants(orgId: string): Promise<AgentGrant[]> {
+    if (!orgId) throw new Error('Invalid organization');
+    if (this.normalized) return this.normalized.listGrants(orgId);
+    const rows = await this.prisma.setting.findMany({
+      where: {
+        OR: [
+          { key: { startsWith: `plugorai:grant:user:${orgId}:` } },
+          { key: { startsWith: `plugorai:grant:application:${orgId}:` } },
+        ],
+      },
+      select: { key: true, value: true },
+    });
+    return rows.flatMap(({ key, value }) => {
+      try {
+        const record: unknown = JSON.parse(value);
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return [];
+        const grant = record as Record<string, unknown>;
+        if (grant.orgId !== orgId || (grant.principalType !== 'user' && grant.principalType !== 'application') ||
+            typeof grant.principalId !== 'string' || typeof grant.agentId !== 'string') return [];
+        const request: AgentAccessRequest = {
+          principalType: grant.principalType,
+          principalId: grant.principalId,
+          orgId,
+          agentId: grant.agentId,
+          action: 'chat',
+        };
+        const expectedKey = `plugorai:grant:${request.principalType}:${orgId}:${request.agentId}:${request.principalId}`;
+        if (key !== expectedKey) return [];
+        const parsed = parseGrant(value, request);
+        return parsed ? [parsed] : [];
+      } catch {
+        return [];
+      }
+    });
+  }
   async assertPrincipalOrganization(request: AgentAccessRequest): Promise<void> {
     if (this.normalized) return this.normalized.assertPrincipalOrganization(request);
     if (request.principalType === 'user') {

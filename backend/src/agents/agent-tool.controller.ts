@@ -5,11 +5,8 @@ import type { RequestLike } from '../auth/auth.types';
 import { PrismaService } from '../prisma/prisma.service';
 import { RagService } from '../rag/rag.service';
 import { PrivacyService } from '../privacy/privacy.service';
-import { PrismaAgentRepository } from './prisma-agent-repository';
-import { AgentAuthorizationGate } from './agent-authorization-gate';
-import { AgentKnowledgeAccess } from './agent-knowledge-access';
 import { AgentToolGateway } from './agent-tool-gateway';
-import { KnowledgeSearchTool } from './knowledge-search-tool';
+import { createAgentToolGateway } from './agent-tool-registry';
 
 class KnowledgeSearchDto {
   @IsString() @MinLength(1) @MaxLength(100) orgId!: string;
@@ -22,10 +19,7 @@ class KnowledgeSearchDto {
 export class AgentToolController {
   private readonly gateway: AgentToolGateway;
   constructor(prisma: PrismaService, rag: RagService, privacy: PrivacyService) {
-    const repository = new PrismaAgentRepository(prisma);
-    const gate = new AgentAuthorizationGate(repository);
-    const knowledge = new AgentKnowledgeAccess(prisma);
-    this.gateway = new AgentToolGateway(gate, [new KnowledgeSearchTool(rag, knowledge, privacy)]);
+    this.gateway = createAgentToolGateway(prisma, rag, privacy);
   }
 
   @Post(':agentId/knowledge-search')

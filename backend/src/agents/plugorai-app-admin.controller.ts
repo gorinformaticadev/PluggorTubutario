@@ -1,4 +1,4 @@
-import { Body, Controller, ForbiddenException, Header, Post, Req, UseGuards, BadRequestException } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Header, Post, Req, UseGuards, BadRequestException, Param } from '@nestjs/common';
 import { IsArray, IsBoolean, IsString, MaxLength, MinLength } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import type { RequestLike } from '../auth/auth.types';
@@ -33,9 +33,21 @@ export class PlugorAiAppAdminController {
     this.credentials = createApplicationCredentialStore(prisma);
     this.agents = new PrismaAgentRepository(prisma);
   }
+  @Get(':orgId')
+  @Header('Cache-Control', 'no-store')
+  async list(@Param('orgId') orgId: string, @Req() req: RequestLike) {
+    await this.assertAdmin(req, orgId);
+    return { credentials: await this.credentials.list(orgId) };
+  }
   private async assertAdmin(req: RequestLike, orgId: string): Promise<void> {
     const userId = String(req.user?.id ?? '');
     if (!userId) throw new ForbiddenException('Acesso negado.');
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { role: true, active: true } });
+    if (user?.active && user.role === 'SUPER_ADMIN') {
+      const org = await this.prisma.organization.findUnique({ where: { id: orgId }, select: { status: true } });
+      if (org?.status === 'active') return;
+      throw new ForbiddenException('Acesso negado.');
+    }
     const member = await this.prisma.membership.findFirst({ where: { userId, orgId, active: true, role: { in: ['ADMIN', 'SUPER_ADMIN'] }, org: { status: 'active' } } });
     if (!member) throw new ForbiddenException('Acesso negado.');
   }

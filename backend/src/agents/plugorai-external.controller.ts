@@ -1,5 +1,5 @@
 import { Body, Controller, Header, Headers, HttpException, HttpStatus, Param, Post } from '@nestjs/common';
-import { IsString, MaxLength, MinLength } from 'class-validator';
+import { IsBoolean, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { PrismaService } from '../prisma/prisma.service';
 import { RagService } from '../rag/rag.service';
 import { LlmService } from '../llm/llm.service';
@@ -10,35 +10,33 @@ import { AgentAuthorizationGate } from './agent-authorization-gate';
 import { createAgentKnowledgeStore, type AgentKnowledgeStore } from './agent-knowledge-storage';
 import { PlugorAiEngine } from './plugorai-engine';
 import { AgentUsageAudit, type AgentUsageOutcome } from './agent-usage-audit';
+import { DistributedUsageLimiter, UsageLimitExceeded } from './distributed-usage-limiter';
+import { ScopedAgentConversations } from './scoped-agent-conversations';
+import { createAgentToolGateway } from './agent-tool-registry';
 
 class ExternalChatDto {
   @IsString() @MinLength(1) @MaxLength(8000) question!: string;
+  @IsOptional() @IsBoolean() allowWebSearch?: boolean;
+  @IsOptional() @IsBoolean() allowTools?: boolean;
+  @IsOptional() @IsString() @MaxLength(100) conversationId?: string;
 }
 
-/** External API uses application credentials, not user sessions.
- * Distributed rate limiting is still required before multi-instance deployment.
- */
+/** External API uses application credentials, not user sessions. */
 @Controller('v1/external/agents')
 export class PlugorAiExternalController {
   private readonly credentials: ApplicationCredentialStore;
   private readonly repository: PrismaAgentRepository;
   private readonly knowledge: AgentKnowledgeStore;
   private readonly audit: AgentUsageAudit;
-  private readonly hits = new Map<string, { count: number; resetAt: number }>();
+  private readonly limiter: DistributedUsageLimiter;
+  private readonly conversations: ScopedAgentConversations;
   constructor(private readonly prisma: PrismaService, private readonly rag: RagService, private readonly llm: LlmService, private readonly privacy: PrivacyService) {
     this.credentials = createApplicationCredentialStore(prisma);
     this.repository = new PrismaAgentRepository(prisma);
     this.knowledge = createAgentKnowledgeStore(prisma);
     this.audit = new AgentUsageAudit(prisma);
-  }
-
-  private limit(id: string): void {
-    const now = Date.now();
-    if (this.hits.size > 10000) this.hits.clear();
-    const entry = this.hits.get(id);
-    const next = !entry || entry.resetAt <= now ? { count: 1, resetAt: now + 60000 } : { count: entry.count + 1, resetAt: entry.resetAt };
-    this.hits.set(id, next);
-    if (next.count > 30) throw new HttpException('Limite de requisições excedido.', HttpStatus.TOO_MANY_REQUESTS);
+    this.limiter = new DistributedUsageLimiter(prisma);
+    this.conversations = new ScopedAgentConversations(prisma);
   }
 
   @Post(':agentId/chat')
@@ -48,7 +46,6 @@ export class PlugorAiExternalController {
     if (!match) throw new HttpException('Credencial inválida.', HttpStatus.UNAUTHORIZED);
     const identity = await this.credentials.authenticate(match[1]);
     if (!identity) throw new HttpException('Credencial inválida.', HttpStatus.UNAUTHORIZED);
-    this.limit(identity.credentialId);
     const gate = new AgentAuthorizationGate({
       resolveAgent: (id) => this.repository.resolveAgent(id),
       getGrants: (request) => this.repository.getGrants(request),
@@ -56,13 +53,47 @@ export class PlugorAiExternalController {
         if (request.principalType !== 'application' || request.principalId !== identity.applicationId || request.orgId !== identity.orgId) throw new Error('Access denied');
       },
     });
-    const engine = new PlugorAiEngine(gate, this.rag, this.llm, this.privacy, this.knowledge);
+    const engine = new PlugorAiEngine(
+      gate,
+      this.rag,
+      this.llm,
+      this.privacy,
+      this.knowledge,
+      createAgentToolGateway(this.prisma, this.rag, this.privacy),
+    );
+    const scope = {
+      principalType: 'application' as const,
+      principalId: identity.applicationId,
+      orgId: identity.orgId,
+      agentId,
+    };
     let outcome: AgentUsageOutcome = 'failed';
     try {
-      const response = await engine.answer({ access: { principalType: 'application', principalId: identity.applicationId, orgId: identity.orgId, agentId, action: 'chat' }, question: dto.question });
+      await gate.assertAllowed({ ...scope, action: 'chat' });
+      await this.limiter.consume(`${identity.orgId}:${identity.applicationId}`);
+      const maskedQuestion = this.privacy.mask(dto.question).masked.trim();
+      if (!maskedQuestion) throw new HttpException('Informe uma pergunta.', HttpStatus.BAD_REQUEST);
+      const conversation = await this.conversations.open(scope, dto.conversationId, maskedQuestion);
+      await this.conversations.addUserMessage(conversation.id, maskedQuestion);
+      const response = await engine.answer({
+        access: { ...scope, action: 'chat' },
+        question: dto.question,
+        allowWebSearch: dto.allowWebSearch === true,
+        allowTools: dto.allowTools === true,
+        history: conversation.history,
+      });
+      await this.conversations.addAnswer(conversation.id, response);
       outcome = response.status;
-      return response;
+      return { ...response, conversationId: conversation.id };
     } catch (error) {
+      if (error instanceof UsageLimitExceeded) {
+        outcome = 'rate_limited';
+        throw new HttpException(
+          { message: 'Limite de uso excedido.', retryAfterSeconds: error.retryAfterSeconds },
+          HttpStatus.TOO_MANY_REQUESTS,
+          { cause: error },
+        );
+      }
       outcome = error instanceof Error && error.message === 'Access denied' ? 'denied' : 'failed';
       if (outcome === 'denied') throw new HttpException('Acesso negado.', HttpStatus.FORBIDDEN);
       throw error;

@@ -24,6 +24,20 @@ export class AgentKnowledgeAccess {
     await this.prisma.setting.upsert({ where: { key }, create: { key, value: 'disabled' }, update: { value: 'disabled' } });
   }
 
+  async listAssignments(agentId: string, orgId: string): Promise<{ documentId: string; enabled: boolean }[]> {
+    const prefix = `plugorai:knowledge:${orgId}:${agentId}:`;
+    const rows = await this.prisma.setting.findMany({
+      where: { key: { startsWith: prefix }, value: { in: ['enabled', 'disabled'] } },
+      select: { key: true, value: true },
+    });
+    return rows.flatMap((row) => {
+      if (!row.key.startsWith(prefix)) return [];
+      const documentId = row.key.slice(prefix.length);
+      if (!documentId) return [];
+      return [{ documentId, enabled: row.value === 'enabled' }];
+    });
+  }
+
   async filterChunks(agentId: string, orgId: string, chunkIds: readonly string[]): Promise<Set<string>> {
     if (!agentId || !orgId || chunkIds.length === 0) return new Set();
     const chunks = await this.prisma.chunk.findMany({

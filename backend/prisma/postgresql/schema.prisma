@@ -26,6 +26,7 @@ model User {
   memberships           Membership[]
   userMemories          UserMemory[]
   deletionRequests      DeletionRequest[]
+  plugorAgentConversations PlugorAgentConversation[]
 }
 
 model TermAcceptance {
@@ -67,6 +68,7 @@ model Organization {
   sharedKnowledge SharedKnowledge[]
   auditEvents AuditEvent[]
   deletionRequests DeletionRequest[]
+  plugorAgentConversations PlugorAgentConversation[]
 }
 
 model Membership {
@@ -499,6 +501,7 @@ model PlugorAgent {
   updatedAt        DateTime @updatedAt
   grants           PlugorAgentGrant[]
   documents        PlugorAgentDocument[]
+  conversations PlugorAgentConversation[]
 }
 
 model PlugorAgentGrant {
@@ -541,4 +544,48 @@ model PlugorAgentDocument {
 
   @@unique([agentId, orgId, documentId])
   @@index([orgId, agentId])
+}
+
+// Distributed per-credential request quotas.
+model PlugorUsageCounter {
+  scopeId      String
+  windowType   String
+  windowStart  DateTime
+  requestCount Int      @default(0)
+
+  @@unique([scopeId, windowType, windowStart])
+  @@index([windowStart])
+}
+
+// Agent conversations are isolated by authenticated principal and organization.
+model PlugorAgentConversation {
+  id            String   @id @default(cuid())
+  principalType String
+  principalId   String
+  orgId         String
+  agentId       String
+  title         String
+  messageCount  Int      @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  messages      PlugorAgentMessage[]
+
+  @@index([principalType, principalId, orgId, agentId, updatedAt], map: "PlugorAgentConversation_scope_updatedAt_idx")
+  userId String?
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  agent PlugorAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model PlugorAgentMessage {
+  id             String   @id @default(cuid())
+  conversationId String
+  position       Int
+  role           String
+  content        String
+  sources        String?
+  createdAt      DateTime @default(now())
+  conversation   PlugorAgentConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, position])
 }

@@ -5,6 +5,7 @@ import { NormalizedAgentKnowledgeAccess } from './normalized-agent-knowledge-acc
 export interface AgentKnowledgeStore {
   allowDocument(agentId: string, orgId: string, documentId: string): Promise<void>;
   revokeDocument(agentId: string, orgId: string, documentId: string): Promise<void>;
+  listAssignments(agentId: string, orgId: string): Promise<{ documentId: string; enabled: boolean }[]>;
   filterChunks(agentId: string, orgId: string, chunkIds: readonly string[]): Promise<Set<string>>;
 }
 

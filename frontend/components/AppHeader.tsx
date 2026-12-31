@@ -30,6 +30,7 @@ export default function AppHeader({
       items: [
         { href: '/documentos', label: 'Conhecimento' },
         { href: '/memoria', label: 'Memória' },
+        { href: '/agentes', label: 'Agentes PlugorAi' },
       ],
     },
     {

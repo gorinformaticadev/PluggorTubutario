@@ -25,7 +25,7 @@ test('knowledge tool scopes search, enforces ACL and masks output', async () => 
   const tool = new KnowledgeSearchTool(rag, knowledge, privacy);
   const result = await tool.run(tool.validateInput({ query: 'hello', limit: 2 }), context);
   assert.deepEqual(options, { orgId: 'org1', orgIds: ['org1'] });
-  assert.deepEqual(result, [{ chunkId: 'a', title: 'Allowed [MASKED]', excerpt: 'Visible [MASKED]' }]);
+  assert.deepEqual(result, [{ chunkId: 'a', title: 'Allowed [MASKED]', excerpt: 'Visible [MASKED]', source: null }]);
 });
 
 test('knowledge tool returns no evidence when agent ACL denies all', async () => {

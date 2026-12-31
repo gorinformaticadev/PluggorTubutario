@@ -1,17 +1,17 @@
 import type { RagService } from '../rag/rag.service';
 import type { PrivacyService } from '../privacy/privacy.service';
-import type { AgentKnowledgeAccess } from './agent-knowledge-access';
+import type { AgentKnowledgeStore } from './agent-knowledge-storage';
 import type { AgentTool } from './agent-tool-gateway';
 
 export interface KnowledgeSearchInput { query: string; limit: number }
-export interface KnowledgeSearchResult { chunkId: string; title: string; excerpt: string }
+export interface KnowledgeSearchResult { chunkId: string; title: string; excerpt: string; source: string | null }
 
 /** Read-only knowledge skill. Requires both execution and knowledge-read grants. */
 export class KnowledgeSearchTool implements AgentTool<KnowledgeSearchInput, KnowledgeSearchResult[]> {
   readonly name = 'knowledge_search';
   readonly readOnly = true;
   readonly requiredActions = ['read_knowledge'] as const;
-  constructor(private readonly rag: RagService, private readonly knowledge: AgentKnowledgeAccess, private readonly privacy: PrivacyService) {}
+  constructor(private readonly rag: RagService, private readonly knowledge: Pick<AgentKnowledgeStore, 'filterChunks'>, private readonly privacy: PrivacyService) {}
 
   validateInput(input: unknown): KnowledgeSearchInput {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid input');
@@ -31,6 +31,7 @@ export class KnowledgeSearchTool implements AgentTool<KnowledgeSearchInput, Know
       chunkId: item.chunkId,
       title: this.privacy.mask(item.documentTitle).masked,
       excerpt: this.privacy.mask(item.content.slice(0, 1200)).masked,
+      source: item.source ? this.privacy.mask(item.source).masked : null,
     }));
   }
 }

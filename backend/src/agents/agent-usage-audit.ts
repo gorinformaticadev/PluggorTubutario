@@ -1,6 +1,6 @@
 import type { PrismaService } from '../prisma/prisma.service';
 
-export type AgentUsageOutcome = 'answered' | 'insufficient_evidence' | 'unverified' | 'denied' | 'failed';
+export type AgentUsageOutcome = 'answered' | 'insufficient_evidence' | 'unverified' | 'denied' | 'rate_limited' | 'failed';
 
 /** Record only identity references and outcome, never prompts, tokens or document contents. */
 export class AgentUsageAudit {
