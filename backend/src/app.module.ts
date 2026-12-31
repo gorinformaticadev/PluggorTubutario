@@ -25,10 +25,11 @@ import { FiscalInvestigationService } from './agent/fiscal-investigation.service
 import { FiscalEvidenceController } from './agent/fiscal-evidence.controller';
 import { PlugorAiController } from './agents/plugorai.controller';
 import { PlugorAiExternalController } from './agents/plugorai-external.controller';
+import { PlugorAiAppAdminController } from './agents/plugorai-app-admin.controller';
 
 @Module({
   imports: [PrismaModule, AuthModule, OrganizationsModule, MemoryModule, AuditModule, DeletionModule, LlmModule, AiModule, GovernanceModule],
-  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController, ProposalsController, FiscalEvidenceController, PlugorAiController, PlugorAiExternalController],
+  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController, ProposalsController, FiscalEvidenceController, PlugorAiController, PlugorAiExternalController, PlugorAiAppAdminController],
   providers: [UsersService, PrivacyService, RagService, ProposalsService, FiscalInvestigationService],
 })
 export class AppModule {}
