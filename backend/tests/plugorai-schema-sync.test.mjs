@@ -1,0 +1,26 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { synchronizeSchema } from '../scripts/sync-plugorai-prisma.mjs';
+
+const fixture = `datasource db { provider = "sqlite" }\nmodel Document {\n  id String @id\n}\n`;
+
+test('schema sync adds four models and document back-reference', () => {
+  const output = synchronizeSchema(fixture);
+  for (const name of ['PlugorAgent', 'PlugorAgentGrant', 'PlugorApplicationCredential', 'PlugorAgentDocument']) {
+    assert.match(output, new RegExp(`model ${name} \\{`));
+  }
+  assert.match(output, /plugorAgentDocuments PlugorAgentDocument\[\]/);
+});
+
+test('schema sync is idempotent', () => {
+  const once = synchronizeSchema(fixture);
+  assert.equal(synchronizeSchema(once), once);
+});
+
+test('schema sync rejects partial state', () => {
+  assert.throws(() => synchronizeSchema(fixture + '\nmodel PlugorAgent { id String @id }'), /Partially synchronized/);
+});
+
+test('schema sync refuses missing Document model', () => {
+  assert.throws(() => synchronizeSchema('model User { id String @id }'), /Document model not found/);
+});
