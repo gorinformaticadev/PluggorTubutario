@@ -4,7 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { RagService } from '../rag/rag.service';
 import { LlmService } from '../llm/llm.service';
 import { PrivacyService } from '../privacy/privacy.service';
-import { PrismaApplicationCredentials } from './prisma-application-credentials';
+import { createApplicationCredentialStore, type ApplicationCredentialStore } from './application-credential-storage';
 import { PrismaAgentRepository } from './prisma-agent-repository';
 import { AgentAuthorizationGate } from './agent-authorization-gate';
 import { createAgentKnowledgeStore, type AgentKnowledgeStore } from './agent-knowledge-storage';
@@ -20,13 +20,13 @@ class ExternalChatDto {
  */
 @Controller('v1/external/agents')
 export class PlugorAiExternalController {
-  private readonly credentials: PrismaApplicationCredentials;
+  private readonly credentials: ApplicationCredentialStore;
   private readonly repository: PrismaAgentRepository;
   private readonly knowledge: AgentKnowledgeStore;
   private readonly audit: AgentUsageAudit;
   private readonly hits = new Map<string, { count: number; resetAt: number }>();
   constructor(private readonly prisma: PrismaService, private readonly rag: RagService, private readonly llm: LlmService, private readonly privacy: PrivacyService) {
-    this.credentials = new PrismaApplicationCredentials(prisma);
+    this.credentials = createApplicationCredentialStore(prisma);
     this.repository = new PrismaAgentRepository(prisma);
     this.knowledge = createAgentKnowledgeStore(prisma);
     this.audit = new AgentUsageAudit(prisma);
@@ -53,9 +53,7 @@ export class PlugorAiExternalController {
       resolveAgent: (id) => this.repository.resolveAgent(id),
       getGrants: (request) => this.repository.getGrants(request),
       assertPrincipalOrganization: async (request) => {
-        if (request.principalType !== 'application' || request.principalId !== identity.applicationId || request.orgId !== identity.orgId) {
-          throw new Error('Access denied');
-        }
+        if (request.principalType !== 'application' || request.principalId !== identity.applicationId || request.orgId !== identity.orgId) throw new Error('Access denied');
       },
     });
     const engine = new PlugorAiEngine(gate, this.rag, this.llm, this.privacy, this.knowledge);
