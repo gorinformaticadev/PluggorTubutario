@@ -29,3 +29,9 @@ test('rejects empty, whitespace-only, and heading-only answers', () => {
 test('rejects a response without supplied evidence', () => {
   assert.equal(validateAnswerCoverage('Conclusão [1]', [], '2027-01-01').valid, false);
 });
+
+test('rejects citation-only answers and citation-only lines', () => {
+  for (const answer of ['[1]', '- [1] [2]', 'Conclusão [1]\n[2]']) {
+    assert.equal(validateAnswerCoverage(answer, sources, '2027-01-01').valid, false);
+  }
+});
