@@ -35,12 +35,13 @@ Construir um núcleo reutilizável de agentes inteligentes independente de tribu
 - Há cotas distribuídas por aplicação em janelas de minuto/dia, persistidas em `PlugorUsageCounter`; os limites configuráveis são `PLUGORAI_RATE_LIMIT_PER_MINUTE` e `PLUGORAI_DAILY_REQUEST_LIMIT`.
 - Foram adicionadas migrações SQLite/PostgreSQL para contadores e conversas isoladas. Verificação local do deploy de todas as migrações SQLite em banco descartável e testes automatizados do backfill ocorreram nesta retomada. PostgreSQL para as novas migrações depende dos checks da PR.
 - Validação mais recente deste worktree: build backend, build frontend e todos os testes locais executáveis passaram; `npm test` reportou 242 aprovados, 0 falhas e 45 testes de PostgreSQL/HTTP ignorados por dependerem do ambiente PostgreSQL configurado. Os dois schemas Prisma validaram e os clientes foram gerados.
+- A CI do commit anterior encontrou contenção intermitente no teste de gravações simultâneas do SQLite. A coordenação por escopo/banco foi adicionada sem remover a transação/contadores no banco; o teste focado passou cinco execuções consecutivas e a suíte local voltou a passar.
 - `prisma migrate deploy` aplicou todas as 18 migrações em SQLite descartável; a verificação confirmou sete tabelas PlugorAi, duas estruturas de índice de quota e três FKs de conversa. O arquivo descartável foi removido.
-- Estado remoto após o envio desta implementação: PR #3 aberta e Draft, sem merge; HEAD `ae7829c1699bf901a7054a82f7e8ff51e504ff36`. Os checks correspondentes ainda precisam ser acompanhados.
+- Estado remoto após o último envio: PR #3 aberta e Draft, sem merge; HEAD `09b2c74b0b86a1991f856c0fdffc44abc2f9da98`. A CI para esse commit ainda precisa ser acompanhada.
 
 ## Pendente (não afirmar concluído)
 
-1. Verificar o check PostgreSQL da PR após o próximo push; CI anterior validou migrations/testes PostgreSQL, antes das migrações mais recentes de conversas e quotas.
+1. Verificar todos os checks da PR no HEAD atual, em especial PostgreSQL 17 e o teste SQLite de concorrência corrigido.
 2. Executar backfill em uma base descartável migrada e verificar mapeamentos de documentos/escopos, contagens, hashes, grants desativados e dados rejeitados; os testes automatizados usam SQLite isolado.
 3. Revisar segurança e integração end-to-end em ambas as bases, incluindo o novo painel e fluxos de chat externo/interno.
 4. Expandir a UI administrativa para membros por nome, políticas/cotas ajustáveis e administração completa de ferramentas; os limites atuais são variáveis de ambiente e o executor continua somente leitura.
@@ -53,7 +54,7 @@ Construir um núcleo reutilizável de agentes inteligentes independente de tribu
 1. Na primeira resposta, **entregar ao usuário um relatório**: objetivo, estado confirmado da PR, último commit, o que já foi implementado, pendências e próximo passo. Não afirmar que a IA lembra automaticamente de outra conversa.
 2. Ler este arquivo no HEAD da branch e consultar a PR #3, seus commits, diff e checks. Se houver divergência, o código e a PR mais recentes prevalecem; atualizar este relatório.
 3. Trabalhar exclusivamente na branch `feat/plugorai-multiagent-foundation`; preservar `main`. Antes de editar, ler os arquivos relevantes. Não duplicar componentes existentes.
-4. Próximo trabalho recomendado: validar as migrações PostgreSQL mais recentes na CI e conferir o backfill numa base descartável migrada, sem ativar `normalized`.
+4. Próximo trabalho recomendado: acompanhar os checks no HEAD enviado e conferir o backfill numa base descartável migrada, sem ativar `normalized`.
 5. Fazer commits rastreáveis na mesma branch/PR. Relatar SHA real, alterações, testes efetivamente realizados ou não e pendências. Não declarar funcionalidade pronta sem build/testes.
 6. Após completar implementação, preparar roteiro para o agente local executar testes finais e devolver resultados; corrigir falhas antes de pedir merge.
 
