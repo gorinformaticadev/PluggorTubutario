@@ -73,7 +73,15 @@ export class PlugorAiExternalController {
     let outcome: AgentUsageOutcome = 'failed';
     try {
       await gate.assertAllowed({ ...scope, action: 'chat' });
-      await this.limiter.consume(`${identity.orgId}:${identity.applicationId}`);
+      const quota = await this.prisma.plugorApplicationQuota.findUnique({
+        where: { orgId_applicationId: { orgId: identity.orgId, applicationId: identity.applicationId } },
+        select: { requestsPerMinute: true, requestsPerDay: true },
+      });
+      await this.limiter.consume(
+        `${identity.orgId}:${identity.applicationId}`,
+        new Date(),
+        quota ? { perMinute: quota.requestsPerMinute, perDay: quota.requestsPerDay } : undefined,
+      );
       const maskedQuestion = this.privacy.mask(dto.question).masked.trim();
       if (!maskedQuestion) throw new HttpException('Informe uma pergunta.', HttpStatus.BAD_REQUEST);
       const conversation = await this.conversations.open(scope, dto.conversationId, maskedQuestion);

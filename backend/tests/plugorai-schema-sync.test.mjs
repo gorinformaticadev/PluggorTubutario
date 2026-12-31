@@ -15,6 +15,7 @@ test('schema sync adds all normalized models and document back-reference', () =>
     'PlugorAgentConversation',
     'PlugorAgentMessage',
     'PlugorAgentMemory',
+    'PlugorApplicationQuota',
   ]) {
     assert.match(output, new RegExp(`model ${name} \\{`));
   }
@@ -45,5 +46,12 @@ test('schema sync rejects partial agent memory models', () => {
   assert.throws(
     () => synchronizeSchema(fixture + '\nmodel PlugorAgentMemory { id String @id }'),
     /Partially synchronized agent memory schema/,
+  );
+});
+
+test('schema sync rejects partial application quota models', () => {
+  assert.throws(
+    () => synchronizeSchema(fixture + '\nmodel PlugorApplicationQuota { id String @id }'),
+    /Partially synchronized application quota schema/,
   );
 });

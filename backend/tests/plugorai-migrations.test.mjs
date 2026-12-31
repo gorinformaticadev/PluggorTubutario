@@ -21,6 +21,7 @@ test('all SQLite PlugorAi migrations install conversation, quota, and agent-memo
     '20261231110000_plugorai_conversations',
     '20261231120000_plugorai_conversation_order',
     '20261231130000_plugorai_agent_memories',
+    '20261231140000_plugorai_application_quotas',
   ]) {
     db.exec(readFileSync(path.join(backend, `prisma/migrations/${migration}/migration.sql`), 'utf8'));
   }
@@ -30,6 +31,7 @@ test('all SQLite PlugorAi migrations install conversation, quota, and agent-memo
   const foreignKeys = db.prepare('PRAGMA foreign_key_list("PlugorAgentConversation")').all();
   assert.equal(foreignKeys.length, 3);
   assert.equal(db.prepare('PRAGMA foreign_key_list("PlugorAgentMemory")').all().length, 4);
+  assert.equal(db.prepare('PRAGMA foreign_key_list("PlugorApplicationQuota")').all().length, 1);
   db.prepare('INSERT INTO "Organization" ("id") VALUES (?)').run('org-1');
   db.prepare('INSERT INTO "User" ("id") VALUES (?)').run('user-1');
   db.prepare('INSERT INTO "PlugorAgent" ("id", "name") VALUES (?, ?)').run('agent-1', 'Agent');
@@ -43,5 +45,11 @@ test('all SQLite PlugorAi migrations install conversation, quota, and agent-memo
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM "PlugorAgentConversation" WHERE "id" = ?').get('conv-user').count, 0);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM "PlugorAgentMessage" WHERE "id" = ?').get('message-1').count, 0);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM "PlugorAgentConversation" WHERE "id" = ?').get('conv-app').count, 1);
+  db.prepare('INSERT INTO "PlugorApplicationQuota" ("id", "orgId", "applicationId", "requestsPerMinute", "requestsPerDay", "updatedAt") VALUES (?, ?, ?, ?, ?, ?)')
+    .run('quota-1', 'org-1', 'app-1', 12, 300, new Date().toISOString());
+  assert.throws(() => db.prepare('INSERT INTO "PlugorApplicationQuota" ("id", "orgId", "applicationId", "requestsPerMinute", "requestsPerDay", "updatedAt") VALUES (?, ?, ?, ?, ?, ?)')
+    .run('quota-2', 'org-1', 'app-1', 20, 500, new Date().toISOString()));
+  db.prepare('DELETE FROM "Organization" WHERE "id" = ?').run('org-1');
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM "PlugorApplicationQuota"').get().count, 0);
   db.close();
 });

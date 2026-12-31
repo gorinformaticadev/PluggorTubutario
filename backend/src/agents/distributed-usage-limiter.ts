@@ -21,6 +21,11 @@ export class UsageLimitExceeded extends Error {
   }
 }
 
+export interface UsageLimits {
+  perMinute: number;
+  perDay: number;
+}
+
 @Injectable()
 export class DistributedUsageLimiter {
   private readonly perMinute = readLimit('PLUGORAI_RATE_LIMIT_PER_MINUTE', 30);
@@ -30,9 +35,14 @@ export class DistributedUsageLimiter {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  async consume(scopeId: string, now = new Date()): Promise<void> {
+  async consume(scopeId: string, now = new Date(), limits?: UsageLimits): Promise<void> {
     if (!scopeId.trim() || scopeId.length > 200 || !Number.isFinite(now.getTime())) {
       throw new Error('Invalid usage quota scope');
+    }
+    const perMinute = limits?.perMinute ?? this.perMinute;
+    const perDay = limits?.perDay ?? this.perDay;
+    if (![perMinute, perDay].every((limit) => Number.isSafeInteger(limit) && limit > 0)) {
+      throw new Error('Usage quota limits must be positive integers');
     }
     const queueKey = `${process.env.DATABASE_URL ?? ''}\u0000${scopeId}`;
     const previous = scopeQueues.get(queueKey) ?? Promise.resolve();
@@ -41,20 +51,20 @@ export class DistributedUsageLimiter {
     scopeQueues.set(queueKey, current);
     await previous;
     try {
-      await this.consumeSerialized(scopeId, now);
+      await this.consumeSerialized(scopeId, now, { perMinute, perDay });
     } finally {
       release();
       if (scopeQueues.get(queueKey) === current) scopeQueues.delete(queueKey);
     }
   }
 
-  private async consumeSerialized(scopeId: string, now: Date): Promise<void> {
+  private async consumeSerialized(scopeId: string, now: Date, limits: UsageLimits): Promise<void> {
     await this.cleanup(now);
     const minuteStart = new Date(Math.floor(now.getTime() / MINUTE_MS) * MINUTE_MS);
     const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const windows = [
-      { type: 'minute', start: minuteStart, limit: this.perMinute, retryAfter: Math.ceil((minuteStart.getTime() + MINUTE_MS - now.getTime()) / 1000) },
-      { type: 'day', start: dayStart, limit: this.perDay, retryAfter: Math.ceil((dayStart.getTime() + DAY_MS - now.getTime()) / 1000) },
+      { type: 'minute', start: minuteStart, limit: limits.perMinute, retryAfter: Math.ceil((minuteStart.getTime() + MINUTE_MS - now.getTime()) / 1000) },
+      { type: 'day', start: dayStart, limit: limits.perDay, retryAfter: Math.ceil((dayStart.getTime() + DAY_MS - now.getTime()) / 1000) },
     ] as const;
 
     const counts = await this.prisma.$transaction(async (tx) => Promise.all(windows.map(async (window) => {

@@ -26,6 +26,7 @@ type Document = { id: string; orgId: string | null; title: string };
 type Member = { userId: string; role: string; user: { phone: string } };
 type Assignment = { agentId: string; documents: { documentId: string; enabled: boolean }[] };
 type Credential = { id: string; applicationId: string; active: boolean; expiresAt: string | null };
+type ApplicationQuota = { applicationId: string; requestsPerMinute: number; requestsPerDay: number; updatedAt: string };
 type Management = {
   agents: Agent[];
   grants: Grant[];
@@ -33,6 +34,7 @@ type Management = {
   members: Member[];
   assignments: Assignment[];
   credentials: Credential[];
+  quotas: ApplicationQuota[];
 };
 type AgentAnswer = {
   status: string;
@@ -104,6 +106,7 @@ export default function AgentsManager({ isPlatformAdmin }: { isPlatformAdmin: bo
     actions: 'chat',
     expiresAt: '',
   });
+  const [quotaForm, setQuotaForm] = useState({ applicationId: '', requestsPerMinute: '30', requestsPerDay: '1000' });
   const [issuedCredential, setIssuedCredential] = useState<{ id: string; token: string } | null>(null);
 
   const selectedOrganization = organizations.find((org) => org.id === orgId);
@@ -143,9 +146,9 @@ export default function AgentsManager({ isPlatformAdmin }: { isPlatformAdmin: bo
       if (canManage) {
         const [snapshot, credentialList] = await Promise.all([
           apiFetch<Omit<Management, 'credentials'>>(`/api/v1/agents/${encodeURIComponent(orgId)}/manage`),
-          apiFetch<{ credentials: Credential[] }>(`/api/v1/applications/${encodeURIComponent(orgId)}`),
+          apiFetch<{ credentials: Credential[]; quotas: ApplicationQuota[] }>(`/api/v1/applications/${encodeURIComponent(orgId)}`),
         ]);
-        const fullSnapshot = { ...snapshot, credentials: credentialList.credentials };
+        const fullSnapshot = { ...snapshot, credentials: credentialList.credentials, quotas: credentialList.quotas };
         setManagement(fullSnapshot);
         setAgents(fullSnapshot.agents);
       } else {
@@ -445,8 +448,8 @@ export default function AgentsManager({ isPlatformAdmin }: { isPlatformAdmin: bo
       setIssuedCredential(result);
       setSuccess('Credencial emitida. Copie-a agora; ela não será exibida novamente.');
       try {
-        const credentialList = await apiFetch<{ credentials: Credential[] }>(`/api/v1/applications/${encodeURIComponent(orgId)}`);
-        setManagement((current) => current ? { ...current, credentials: credentialList.credentials } : current);
+        const credentialList = await apiFetch<{ credentials: Credential[]; quotas: ApplicationQuota[] }>(`/api/v1/applications/${encodeURIComponent(orgId)}`);
+        setManagement((current) => current ? { ...current, credentials: credentialList.credentials, quotas: credentialList.quotas } : current);
       } catch {
         setError('Credencial emitida, mas a lista de credenciais não pôde ser atualizada.');
       }
@@ -455,6 +458,22 @@ export default function AgentsManager({ isPlatformAdmin }: { isPlatformAdmin: bo
     } finally {
       setSaving(false);
     }
+  }
+
+  async function saveApplicationQuota(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!orgId || !quotaForm.applicationId.trim()) return;
+    await runAction(async () => {
+      await apiFetch('/api/v1/applications/quotas', {
+        method: 'POST',
+        body: JSON.stringify({
+          orgId,
+          applicationId: quotaForm.applicationId.trim(),
+          requestsPerMinute: Number(quotaForm.requestsPerMinute),
+          requestsPerDay: Number(quotaForm.requestsPerDay),
+        }),
+      });
+    }, 'Limites da aplicação atualizados.');
   }
 
   async function revokeCredential() {
@@ -736,6 +755,40 @@ export default function AgentsManager({ isPlatformAdmin }: { isPlatformAdmin: bo
               </label>
             </div>
             <button className="btn" type="submit" disabled={saving || !agentId}>Conceder acesso à aplicação</button>
+          </form>
+
+          <form className="form" onSubmit={saveApplicationQuota}>
+            <h3>Limites de uso por aplicação</h3>
+            <p className="hint">Aplicações sem configuração usam os limites globais do ambiente.</p>
+            <div className="form-grid-2">
+              <label className="field">ID da aplicação
+                <input value={quotaForm.applicationId} onChange={(event) => setQuotaForm({ ...quotaForm, applicationId: event.target.value })} maxLength={100} required />
+              </label>
+              <label className="field">Requisições por minuto
+                <input type="number" value={quotaForm.requestsPerMinute} onChange={(event) => setQuotaForm({ ...quotaForm, requestsPerMinute: event.target.value })} min={1} max={100000} required />
+              </label>
+              <label className="field">Requisições por dia
+                <input type="number" value={quotaForm.requestsPerDay} onChange={(event) => setQuotaForm({ ...quotaForm, requestsPerDay: event.target.value })} min={1} max={10000000} required />
+              </label>
+            </div>
+            <button className="btn" type="submit" disabled={saving}>Salvar limites</button>
+            {management.quotas.length ? (
+              <ul className="list">
+                {management.quotas.map((quota) => (
+                  <li className="item" key={quota.applicationId}>
+                    <span>{quota.applicationId} · {quota.requestsPerMinute}/min · {quota.requestsPerDay}/dia</span>
+                    <button className="btn btn-small" type="button" disabled={saving} onClick={() => {
+                      void runAction(async () => {
+                        await apiFetch('/api/v1/applications/quotas', {
+                          method: 'DELETE',
+                          body: JSON.stringify({ orgId, applicationId: quota.applicationId }),
+                        });
+                      }, 'Limites globais restaurados para a aplicação.');
+                    }}>Restaurar padrão</button>
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="hint">Nenhuma aplicação tem limites próprios.</p>}
           </form>
 
           <div>

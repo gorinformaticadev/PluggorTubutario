@@ -1,5 +1,5 @@
-import { Body, Controller, ForbiddenException, Get, Header, Post, Req, UseGuards, BadRequestException, Param } from '@nestjs/common';
-import { IsArray, IsBoolean, IsString, MaxLength, MinLength } from 'class-validator';
+import { Body, Controller, Delete, ForbiddenException, Get, Header, Post, Req, UseGuards, BadRequestException, Param } from '@nestjs/common';
+import { IsArray, IsBoolean, IsInt, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import type { RequestLike } from '../auth/auth.types';
 import { PrismaService } from '../prisma/prisma.service';
@@ -23,6 +23,16 @@ class AppGrantDto {
   @IsArray() @IsString({ each: true }) actions!: string[];
   @IsBoolean() active!: boolean;
 }
+class ApplicationQuotaDto {
+  @IsString() @MinLength(1) @MaxLength(100) orgId!: string;
+  @IsString() @MinLength(1) @MaxLength(100) applicationId!: string;
+  @IsInt() @Min(1) @Max(100000) requestsPerMinute!: number;
+  @IsInt() @Min(1) @Max(10000000) requestsPerDay!: number;
+}
+class DeleteApplicationQuotaDto {
+  @IsString() @MinLength(1) @MaxLength(100) orgId!: string;
+  @IsString() @MinLength(1) @MaxLength(100) applicationId!: string;
+}
 
 @Controller('v1/applications')
 @UseGuards(AuthGuard)
@@ -37,7 +47,15 @@ export class PlugorAiAppAdminController {
   @Header('Cache-Control', 'no-store')
   async list(@Param('orgId') orgId: string, @Req() req: RequestLike) {
     await this.assertAdmin(req, orgId);
-    return { credentials: await this.credentials.list(orgId) };
+    const [credentials, quotas] = await Promise.all([
+      this.credentials.list(orgId),
+      this.prisma.plugorApplicationQuota.findMany({
+        where: { orgId },
+        select: { applicationId: true, requestsPerMinute: true, requestsPerDay: true, updatedAt: true },
+        orderBy: { applicationId: 'asc' },
+      }),
+    ]);
+    return { credentials, quotas };
   }
   private async assertAdmin(req: RequestLike, orgId: string): Promise<void> {
     const userId = String(req.user?.id ?? '');
@@ -63,6 +81,32 @@ export class PlugorAiAppAdminController {
   async revoke(@Body() dto: RevokeDto, @Req() req: RequestLike) {
     await this.assertAdmin(req, dto.orgId);
     return { ok: await this.credentials.revoke(dto.credentialId, dto.orgId) };
+  }
+  @Post('quotas')
+  async saveQuota(@Body() dto: ApplicationQuotaDto, @Req() req: RequestLike) {
+    await this.assertAdmin(req, dto.orgId);
+    return this.prisma.plugorApplicationQuota.upsert({
+      where: { orgId_applicationId: { orgId: dto.orgId, applicationId: dto.applicationId } },
+      create: {
+        orgId: dto.orgId,
+        applicationId: dto.applicationId,
+        requestsPerMinute: dto.requestsPerMinute,
+        requestsPerDay: dto.requestsPerDay,
+      },
+      update: {
+        requestsPerMinute: dto.requestsPerMinute,
+        requestsPerDay: dto.requestsPerDay,
+      },
+      select: { applicationId: true, requestsPerMinute: true, requestsPerDay: true, updatedAt: true },
+    });
+  }
+  @Delete('quotas')
+  async deleteQuota(@Body() dto: DeleteApplicationQuotaDto, @Req() req: RequestLike) {
+    await this.assertAdmin(req, dto.orgId);
+    const result = await this.prisma.plugorApplicationQuota.deleteMany({
+      where: { orgId: dto.orgId, applicationId: dto.applicationId },
+    });
+    return { ok: result.count > 0 };
   }
   @Post('grants')
   async grant(@Body() dto: AppGrantDto, @Req() req: RequestLike) {

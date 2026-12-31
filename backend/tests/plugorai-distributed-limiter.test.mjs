@@ -55,4 +55,14 @@ test('per-application limits are shared across concurrent requests and fixed win
   assert.equal(counters.find((counter) => counter.scopeId === 'org-1:app-1' && counter.windowType === 'minute' && counter.windowStart.getTime() === start.getTime()).requestCount, 6);
   assert.equal(counters.find((counter) => counter.scopeId === 'org-1:app-1' && counter.windowType === 'day' && counter.windowStart.getTime() === Date.UTC(2026, 11, 31)).requestCount, 6);
   assert.equal(counters.find((counter) => counter.scopeId === 'org-1:app-1' && counter.windowType === 'day' && counter.windowStart.getTime() === nextWindow.getTime()).requestCount, 1);
+
+  const policyResults = await Promise.allSettled(
+    Array.from({ length: 3 }, () => limiter.consume('org-1:app-policy', start, { perMinute: 2, perDay: 2 })),
+  );
+  assert.equal(policyResults.filter((result) => result.status === 'fulfilled').length, 2);
+  assert.ok(policyResults.find((result) => result.status === 'rejected').reason instanceof UsageLimitExceeded);
+  await assert.rejects(
+    limiter.consume('org-1:app-policy', new Date(start.getTime() + 60_000), { perMinute: 10, perDay: 2 }),
+    UsageLimitExceeded,
+  );
 });

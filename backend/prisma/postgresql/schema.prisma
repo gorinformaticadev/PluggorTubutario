@@ -72,6 +72,7 @@ model Organization {
   deletionRequests DeletionRequest[]
   plugorAgentConversations PlugorAgentConversation[]
   plugorAgentMemories PlugorAgentMemory[]
+  plugorApplicationQuotas PlugorApplicationQuota[]
 }
 
 model Membership {
@@ -613,4 +614,18 @@ model PlugorAgentMemory {
   @@index([scopeType, scopeId, orgId, agentId, updatedAt], map: "PlugorAgentMemory_scope_updatedAt_idx")
   owner User? @relation("PlugorAgentMemoryOwner", fields: [ownerUserId], references: [id], onDelete: Cascade)
   creator User? @relation("PlugorAgentMemoryCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)
+}
+
+// Per-application request policy; environment limits remain the fallback.
+model PlugorApplicationQuota {
+  id                String   @id @default(cuid())
+  orgId             String
+  applicationId     String
+  requestsPerMinute Int
+  requestsPerDay    Int
+  updatedAt         DateTime @updatedAt
+  organization      Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, applicationId])
+  @@index([orgId])
 }

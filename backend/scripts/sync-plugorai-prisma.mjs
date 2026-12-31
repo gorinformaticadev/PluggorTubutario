@@ -76,6 +76,21 @@ model PlugorUsageCounter {
   @@index([windowStart])
 }
 `;
+const applicationQuotaModel = `
+// Per-application request policy; environment limits remain the fallback.
+model PlugorApplicationQuota {
+  id                String   @id @default(cuid())
+  orgId             String
+  applicationId     String
+  requestsPerMinute Int
+  requestsPerDay    Int
+  updatedAt         DateTime @updatedAt
+  organization      Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, applicationId])
+  @@index([orgId])
+}
+`;
 const conversationModels = `
 // Agent conversations are isolated by authenticated principal and organization.
 model PlugorAgentConversation {
@@ -149,6 +164,15 @@ export function synchronizeSchema(source) {
   }
   if (existing.length === 0) output = output.trimEnd() + '\n' + models;
   if (!/\bmodel\s+PlugorUsageCounter\s*\{/.test(output)) output = output.trimEnd() + '\n' + usageCounterModel;
+  const quotaMatch = /\bmodel\s+PlugorApplicationQuota\s*\{[\s\S]*?\n\}/.exec(output);
+  if (quotaMatch) {
+    const requiredFields = ['id', 'orgId', 'applicationId', 'requestsPerMinute', 'requestsPerDay', 'updatedAt', 'organization'];
+    if (requiredFields.some((field) => !new RegExp(`\\b${field}\\??\\s+`).test(quotaMatch[0]))) {
+      throw new Error('Partially synchronized application quota schema');
+    }
+  } else {
+    output = output.trimEnd() + '\n' + applicationQuotaModel;
+  }
   const conversationNames = ['PlugorAgentConversation', 'PlugorAgentMessage'];
   const existingConversations = conversationNames.filter((name) => new RegExp(`\\bmodel\\s+${name}\\s*\\{`).test(output));
   if (existingConversations.length > 0 && existingConversations.length !== conversationNames.length) {
@@ -170,6 +194,8 @@ export function synchronizeSchema(source) {
     ['PlugorAgent', 'conversations PlugorAgentConversation[]'],
     ['PlugorAgent', 'memories PlugorAgentMemory[]'],
     ['Organization', 'plugorAgentMemories PlugorAgentMemory[]'],
+    ['Organization', 'plugorApplicationQuotas PlugorApplicationQuota[]'],
+    ['PlugorApplicationQuota', 'organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)'],
     ['User', 'plugorAgentMemoriesOwned PlugorAgentMemory[] @relation("PlugorAgentMemoryOwner")'],
     ['User', 'plugorAgentMemoriesCreated PlugorAgentMemory[] @relation("PlugorAgentMemoryCreator")'],
     ['PlugorAgentMemory', 'organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)'],
