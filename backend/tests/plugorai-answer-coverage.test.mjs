@@ -19,3 +19,13 @@ test('rejects references not in evidence', () => {
   assert.equal(result.valid, false);
   assert.deepEqual(result.unknownReferences, ['3']);
 });
+
+test('rejects empty, whitespace-only, and heading-only answers', () => {
+  for (const answer of ['', '  \n  ', '# Resposta\n## Sem conteúdo']) {
+    assert.equal(validateAnswerCoverage(answer, sources, '2027-01-01').valid, false);
+  }
+});
+
+test('rejects a response without supplied evidence', () => {
+  assert.equal(validateAnswerCoverage('Conclusão [1]', [], '2027-01-01').valid, false);
+});
