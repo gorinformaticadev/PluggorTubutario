@@ -155,7 +155,7 @@ export class PlugorAiController {
         where: { orgId, active: true, org: { status: 'active' }, user: { active: true } },
         orderBy: { userId: 'asc' },
         take: 500,
-        select: { userId: true, role: true },
+        select: { userId: true, role: true, user: { select: { phone: true } } },
       }),
       Promise.all(agents.map(async (agent) => ({
         agentId: agent.id,

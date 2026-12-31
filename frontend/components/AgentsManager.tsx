@@ -23,7 +23,7 @@ type Grant = {
   active: boolean;
 };
 type Document = { id: string; orgId: string | null; title: string };
-type Member = { userId: string; role: string };
+type Member = { userId: string; role: string; user: { phone: string } };
 type Assignment = { agentId: string; documents: { documentId: string; enabled: boolean }[] };
 type Credential = { id: string; applicationId: string; active: boolean; expiresAt: string | null };
 type Management = {
@@ -697,7 +697,7 @@ export default function AgentsManager({ isPlatformAdmin }: { isPlatformAdmin: bo
               <label className="field">Membro
                 <select value={grantForm.userId} onChange={(event) => setGrantForm({ ...grantForm, userId: event.target.value })} required>
                   <option value="">Selecione um membro</option>
-                  {management.members.map((member) => <option key={member.userId} value={member.userId}>{member.userId} ({member.role})</option>)}
+                  {management.members.map((member) => <option key={member.userId} value={member.userId}>{member.user.phone} · {member.role}</option>)}
                 </select>
               </label>
               <label className="field">Ações (chat, read_knowledge, execute_tool, manage)
