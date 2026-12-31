@@ -1,6 +1,4 @@
-/** PlugorAi: domain-neutral agent configuration contracts.
- * Definitions are data; the engine must not depend on a specific business domain.
- */
+/** PlugorAi: domain-neutral agent configuration contracts. */
 export interface AgentDefinition {
   id: string;
   name: string;
@@ -19,7 +17,7 @@ export const TRIBUTAI_AGENT: AgentDefinition = Object.freeze({
   description: 'Assistente especializado em tributacao brasileira.',
   enabled: true,
   knowledgeScopes: ['global', 'organization'],
-  allowedTools: ['fiscal_evidence'],
+  allowedTools: ['fiscal_evidence', 'knowledge_search'],
   allowWebSearch: false,
   requireCitations: true,
 });

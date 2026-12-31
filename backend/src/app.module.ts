@@ -27,10 +27,11 @@ import { PlugorAiController } from './agents/plugorai.controller';
 import { PlugorAiExternalController } from './agents/plugorai-external.controller';
 import { PlugorAiAppAdminController } from './agents/plugorai-app-admin.controller';
 import { AgentKnowledgeAdminController } from './agents/agent-knowledge-admin.controller';
+import { AgentToolController } from './agents/agent-tool.controller';
 
 @Module({
   imports: [PrismaModule, AuthModule, OrganizationsModule, MemoryModule, AuditModule, DeletionModule, LlmModule, AiModule, GovernanceModule],
-  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController, ProposalsController, FiscalEvidenceController, PlugorAiController, PlugorAiExternalController, PlugorAiAppAdminController, AgentKnowledgeAdminController],
+  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController, ProposalsController, FiscalEvidenceController, PlugorAiController, PlugorAiExternalController, PlugorAiAppAdminController, AgentKnowledgeAdminController, AgentToolController],
   providers: [UsersService, PrivacyService, RagService, ProposalsService, FiscalInvestigationService],
 })
 export class AppModule {}
