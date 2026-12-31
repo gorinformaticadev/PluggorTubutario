@@ -8,7 +8,7 @@ import { LlmService } from '../llm/llm.service';
 import { PrivacyService } from '../privacy/privacy.service';
 import { PrismaAgentRepository } from './prisma-agent-repository';
 import { AgentAuthorizationGate } from './agent-authorization-gate';
-import { AgentKnowledgeAccess } from './agent-knowledge-access';
+import { createAgentKnowledgeStore, type AgentKnowledgeStore } from './agent-knowledge-storage';
 import { PlugorAiEngine } from './plugorai-engine';
 import type { AgentDefinition } from './agent-catalog';
 import type { AgentAction } from './agent-access-policy';
@@ -43,12 +43,12 @@ class DocumentGrantDto {
 export class PlugorAiController {
   private readonly repository: PrismaAgentRepository;
   private readonly gate: AgentAuthorizationGate;
-  private readonly knowledge: AgentKnowledgeAccess;
+  private readonly knowledge: AgentKnowledgeStore;
   private readonly engine: PlugorAiEngine;
   constructor(private readonly prisma: PrismaService, rag: RagService, llm: LlmService, privacy: PrivacyService) {
     this.repository = new PrismaAgentRepository(prisma);
     this.gate = new AgentAuthorizationGate(this.repository);
-    this.knowledge = new AgentKnowledgeAccess(prisma);
+    this.knowledge = createAgentKnowledgeStore(prisma);
     this.engine = new PlugorAiEngine(this.gate, rag, llm, privacy, this.knowledge);
   }
   private userId(req: RequestLike): string {
@@ -60,7 +60,6 @@ export class PlugorAiController {
     const membership = await this.prisma.membership.findFirst({ where: { userId, orgId, active: true, role: { in: ['ADMIN', 'SUPER_ADMIN'] }, org: { status: 'active' } } });
     if (!membership) throw new ForbiddenException('Administração não autorizada.');
   }
-
   @Get(':orgId')
   @Header('Cache-Control', 'no-store')
   async list(@Param('orgId') orgId: string, @Req() req: RequestLike) {
@@ -68,20 +67,15 @@ export class PlugorAiController {
     await this.repository.assertPrincipalOrganization({ principalType: 'user', principalId: userId, orgId, agentId: '', action: 'chat' });
     const accessible: AgentDefinition[] = [];
     for (const agent of await this.repository.listAgents()) {
-      try {
-        await this.gate.assertAllowed({ principalType: 'user', principalId: userId, orgId, agentId: agent.id, action: 'chat' });
-        accessible.push(agent);
-      } catch { /* deny */ }
+      try { await this.gate.assertAllowed({ principalType: 'user', principalId: userId, orgId, agentId: agent.id, action: 'chat' }); accessible.push(agent); } catch { /* deny */ }
     }
     return { agents: accessible };
   }
-
   @Post(':agentId/chat')
   @Header('Cache-Control', 'no-store')
   async chat(@Param('agentId') agentId: string, @Body() dto: AgentChatDto, @Req() req: RequestLike) {
     return this.engine.answer({ access: { principalType: 'user', principalId: this.userId(req), orgId: dto.orgId, agentId, action: 'chat' }, question: dto.question });
   }
-
   @Post(':orgId/manage')
   async saveAgent(@Param('orgId') orgId: string, @Body() dto: AgentUpsertDto, @Req() req: RequestLike) {
     const userId = this.userId(req);
@@ -93,7 +87,6 @@ export class PlugorAiController {
     await this.repository.saveAgent(dto);
     return { ok: true, id: dto.id };
   }
-
   @Post(':agentId/grants')
   async grant(@Param('agentId') agentId: string, @Body() dto: GrantDto, @Req() req: RequestLike) {
     await this.assertAdmin(this.userId(req), dto.orgId);
@@ -105,7 +98,6 @@ export class PlugorAiController {
     await this.repository.saveGrant({ principalType: 'user', principalId: dto.userId, orgId: dto.orgId, agentId, actions: dto.actions as AgentAction[], active: dto.active });
     return { ok: true };
   }
-
   @Post(':agentId/knowledge')
   async allowDocument(@Param('agentId') agentId: string, @Body() dto: DocumentGrantDto, @Req() req: RequestLike) {
     await this.assertAdmin(this.userId(req), dto.orgId);
