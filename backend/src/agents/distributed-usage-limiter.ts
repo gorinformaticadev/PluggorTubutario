@@ -3,6 +3,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * 60_000;
+const scopeQueues = new Map<string, Promise<void>>();
 
 function readLimit(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -33,6 +34,21 @@ export class DistributedUsageLimiter {
     if (!scopeId.trim() || scopeId.length > 200 || !Number.isFinite(now.getTime())) {
       throw new Error('Invalid usage quota scope');
     }
+    const queueKey = `${process.env.DATABASE_URL ?? ''}\u0000${scopeId}`;
+    const previous = scopeQueues.get(queueKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    scopeQueues.set(queueKey, current);
+    await previous;
+    try {
+      await this.consumeSerialized(scopeId, now);
+    } finally {
+      release();
+      if (scopeQueues.get(queueKey) === current) scopeQueues.delete(queueKey);
+    }
+  }
+
+  private async consumeSerialized(scopeId: string, now: Date): Promise<void> {
     await this.cleanup(now);
     const minuteStart = new Date(Math.floor(now.getTime() / MINUTE_MS) * MINUTE_MS);
     const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));

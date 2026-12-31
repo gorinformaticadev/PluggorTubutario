@@ -40,7 +40,7 @@ test('per-application limits are shared across concurrent requests and fixed win
   const limiter = new DistributedUsageLimiter(prisma);
   const start = new Date('2026-12-31T12:00:00.000Z');
   const results = await Promise.allSettled(
-    Array.from({ length: 6 }, () => limiter.consume('org-1:app-1', start)),
+    Array.from({ length: 6 }, () => new DistributedUsageLimiter(prisma).consume('org-1:app-1', start)),
   );
   assert.equal(results.filter((result) => result.status === 'fulfilled').length, 3);
   const rejected = results.filter((result) => result.status === 'rejected');
