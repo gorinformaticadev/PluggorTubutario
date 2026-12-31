@@ -12,6 +12,7 @@ import { PlugorAiEngine } from './plugorai-engine';
 import { AgentUsageAudit, type AgentUsageOutcome } from './agent-usage-audit';
 import { DistributedUsageLimiter, UsageLimitExceeded } from './distributed-usage-limiter';
 import { ScopedAgentConversations } from './scoped-agent-conversations';
+import { ScopedAgentMemories } from './scoped-agent-memories';
 import { createAgentToolGateway } from './agent-tool-registry';
 
 class ExternalChatDto {
@@ -30,6 +31,7 @@ export class PlugorAiExternalController {
   private readonly audit: AgentUsageAudit;
   private readonly limiter: DistributedUsageLimiter;
   private readonly conversations: ScopedAgentConversations;
+  private readonly memories: ScopedAgentMemories;
   constructor(private readonly prisma: PrismaService, private readonly rag: RagService, private readonly llm: LlmService, private readonly privacy: PrivacyService) {
     this.credentials = createApplicationCredentialStore(prisma);
     this.repository = new PrismaAgentRepository(prisma);
@@ -37,6 +39,7 @@ export class PlugorAiExternalController {
     this.audit = new AgentUsageAudit(prisma);
     this.limiter = new DistributedUsageLimiter(prisma);
     this.conversations = new ScopedAgentConversations(prisma);
+    this.memories = new ScopedAgentMemories(prisma, privacy);
   }
 
   @Post(':agentId/chat')
@@ -81,6 +84,7 @@ export class PlugorAiExternalController {
         allowWebSearch: dto.allowWebSearch === true,
         allowTools: dto.allowTools === true,
         history: conversation.history,
+        memory: await this.memories.context(scope),
       });
       await this.conversations.addAnswer(conversation.id, response);
       outcome = response.status;

@@ -4,7 +4,7 @@ import { synchronizeSchema } from '../scripts/sync-plugorai-prisma.mjs';
 
 const fixture = `datasource db { provider = "sqlite" }\nmodel User {\n  id String @id\n}\nmodel Organization {\n  id String @id\n}\nmodel Document {\n  id String @id\n}\n`;
 
-test('schema sync adds four models and document back-reference', () => {
+test('schema sync adds all normalized models and document back-reference', () => {
   const output = synchronizeSchema(fixture);
   for (const name of [
     'PlugorAgent',

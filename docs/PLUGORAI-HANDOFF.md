@@ -22,7 +22,7 @@ Construir um núcleo reutilizável de agentes inteligentes independente de tribu
 - RAG com abstenção, evidências, validação estrutural e verificação semântica fail-closed; pesquisa web e ferramenta read-only `knowledge_search` só com opt-in e permissões explícitas.
 - Histórico de conversa e memórias específicos por agente e escopo; memórias gerais elegíveis também podem servir de contexto. Todo contexto é mascarado e não é usado como evidência.
 - Cotas persistentes por aplicação em janelas de minuto/dia, backfill aditivo e migrações SQLite/PostgreSQL para oito tabelas PlugorAi.
-- Validação local atual: build backend/frontend passaram; `npm test` reportou 246 aprovados, 0 falhas e 45 testes de PostgreSQL/HTTP ignorados por dependerem do ambiente configurado. Ambos os schemas Prisma validaram e os clientes foram gerados.
+- Validação local atual: build backend/frontend passaram; `npm test` reportou 247 aprovados, 0 falhas e 45 testes de PostgreSQL/HTTP ignorados por dependerem do ambiente configurado. Ambos os schemas Prisma validaram e os clientes foram gerados.
 - Todas as 19 migrações SQLite foram aplicadas em banco descartável; foram confirmadas oito tabelas PlugorAi, índices e FKs de conversa/memória. O arquivo foi removido.
 - Backfill exercitado em outra base descartável com fixtures sintéticas: dry-run, apply e repetição passaram com zero rejeições. Grant revogado, ACL desabilitada, credencial, `Setting` preservado e idempotência foram verificados. Nenhum banco de aplicação foi alterado.
 - CI no HEAD anterior passou para frontend, backend/SQLite e PostgreSQL 17; os novos modelos/migrações de memória precisam de CI no próximo HEAD.

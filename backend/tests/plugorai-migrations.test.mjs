@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const backend = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('all SQLite PlugorAi migrations install scoped conversation and quota constraints', () => {
+test('all SQLite PlugorAi migrations install conversation, quota, and agent-memory constraints', () => {
   const db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys = ON');
   db.exec(`

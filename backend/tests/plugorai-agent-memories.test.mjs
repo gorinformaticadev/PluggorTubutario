@@ -42,6 +42,24 @@ test('agent memory context is masked and remains separated by scope', async () =
   ]);
 });
 
+test('application principals receive only organization memory, never a colliding user scope', async () => {
+  const queries = [];
+  const memories = new ScopedAgentMemories({
+    plugorAgentMemory: {
+      findMany: async ({ where }) => {
+        queries.push(where);
+        return where.scopeType === 'organization'
+          ? [{ title: 'Policy', content: 'Shared context' }]
+          : [];
+      },
+    },
+  }, privacy);
+  const applicationScope = { ...scope, principalType: 'application', principalId: 'user-1' };
+
+  assert.deepEqual(await memories.context(applicationScope), ['Organizacional: Policy - Shared context']);
+  assert.deepEqual(queries.map((query) => query.scopeType), ['organization']);
+});
+
 test('agent memories are bounded and tied to the authenticated owner', async () => {
   let created;
   const memories = new ScopedAgentMemories({

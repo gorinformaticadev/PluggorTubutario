@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { PrivacyService } from '../privacy/privacy.service';
 import type { AgentConversationScope } from './scoped-agent-conversations';
@@ -15,7 +15,7 @@ export class ScopedAgentMemories {
         orgId: scope.orgId,
         agentId: scope.agentId,
         OR: [
-          { scopeType: 'user', scopeId: scope.principalId },
+          ...(scope.principalType === 'user' ? [{ scopeType: 'user', scopeId: scope.principalId }] : []),
           { scopeType: 'organization', scopeId: scope.orgId },
         ],
       },
@@ -27,12 +27,12 @@ export class ScopedAgentMemories {
 
   async context(scope: AgentConversationScope): Promise<string[]> {
     const [personal, organizational] = await Promise.all([
-      this.prisma.plugorAgentMemory.findMany({
+      scope.principalType === 'user' ? this.prisma.plugorAgentMemory.findMany({
         where: { orgId: scope.orgId, agentId: scope.agentId, scopeType: 'user', scopeId: scope.principalId },
         orderBy: { updatedAt: 'desc' },
         take: 5,
         select: { title: true, content: true },
-      }),
+      }) : Promise.resolve([]),
       this.prisma.plugorAgentMemory.findMany({
         where: { orgId: scope.orgId, agentId: scope.agentId, scopeType: 'organization', scopeId: scope.orgId },
         orderBy: { updatedAt: 'desc' },
@@ -61,6 +61,7 @@ export class ScopedAgentMemories {
     createdByUserId: string,
     input: { scopeType: AgentMemoryType; title?: string; content: string },
   ) {
+    if (scope.principalType !== 'user') throw new ForbiddenException('Somente usuários podem gerenciar memórias do agente.');
     if (input.scopeType !== 'user' && input.scopeType !== 'organization') {
       throw new BadRequestException('Escopo de memória inválido.');
     }
@@ -105,7 +106,7 @@ export class ScopedAgentMemories {
         orgId: scope.orgId,
         agentId: scope.agentId,
         OR: [
-          { scopeType: 'user', scopeId: scope.principalId },
+          ...(scope.principalType === 'user' ? [{ scopeType: 'user', scopeId: scope.principalId }] : []),
           { scopeType: 'organization', scopeId: scope.orgId },
         ],
       },
@@ -119,6 +120,7 @@ export class ScopedAgentMemories {
   }
 
   async delete(scope: AgentConversationScope, id: string, scopeType: AgentMemoryType): Promise<boolean> {
+    if (scope.principalType !== 'user') throw new ForbiddenException('Somente usuários podem excluir memórias do agente.');
     const result = await this.prisma.plugorAgentMemory.deleteMany({
       where: {
         id,
