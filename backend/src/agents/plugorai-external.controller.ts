@@ -7,7 +7,7 @@ import { PrivacyService } from '../privacy/privacy.service';
 import { PrismaApplicationCredentials } from './prisma-application-credentials';
 import { PrismaAgentRepository } from './prisma-agent-repository';
 import { AgentAuthorizationGate } from './agent-authorization-gate';
-import { AgentKnowledgeAccess } from './agent-knowledge-access';
+import { createAgentKnowledgeStore, type AgentKnowledgeStore } from './agent-knowledge-storage';
 import { PlugorAiEngine } from './plugorai-engine';
 import { AgentUsageAudit, type AgentUsageOutcome } from './agent-usage-audit';
 
@@ -22,13 +22,13 @@ class ExternalChatDto {
 export class PlugorAiExternalController {
   private readonly credentials: PrismaApplicationCredentials;
   private readonly repository: PrismaAgentRepository;
-  private readonly knowledge: AgentKnowledgeAccess;
+  private readonly knowledge: AgentKnowledgeStore;
   private readonly audit: AgentUsageAudit;
   private readonly hits = new Map<string, { count: number; resetAt: number }>();
   constructor(private readonly prisma: PrismaService, private readonly rag: RagService, private readonly llm: LlmService, private readonly privacy: PrivacyService) {
     this.credentials = new PrismaApplicationCredentials(prisma);
     this.repository = new PrismaAgentRepository(prisma);
-    this.knowledge = new AgentKnowledgeAccess(prisma);
+    this.knowledge = createAgentKnowledgeStore(prisma);
     this.audit = new AgentUsageAudit(prisma);
   }
 
@@ -61,10 +61,7 @@ export class PlugorAiExternalController {
     const engine = new PlugorAiEngine(gate, this.rag, this.llm, this.privacy, this.knowledge);
     let outcome: AgentUsageOutcome = 'failed';
     try {
-      const response = await engine.answer({
-        access: { principalType: 'application', principalId: identity.applicationId, orgId: identity.orgId, agentId, action: 'chat' },
-        question: dto.question,
-      });
+      const response = await engine.answer({ access: { principalType: 'application', principalId: identity.applicationId, orgId: identity.orgId, agentId, action: 'chat' }, question: dto.question });
       outcome = response.status;
       return response;
     } catch (error) {
@@ -72,7 +69,6 @@ export class PlugorAiExternalController {
       if (outcome === 'denied') throw new HttpException('Acesso negado.', HttpStatus.FORBIDDEN);
       throw error;
     } finally {
-      // Audit failures fail closed: do not silently report an unaudited successful call.
       await this.audit.record({ orgId: identity.orgId, agentId, applicationId: identity.applicationId, outcome });
     }
   }
