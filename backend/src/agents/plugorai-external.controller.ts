@@ -9,24 +9,27 @@ import { PrismaAgentRepository } from './prisma-agent-repository';
 import { AgentAuthorizationGate } from './agent-authorization-gate';
 import { AgentKnowledgeAccess } from './agent-knowledge-access';
 import { PlugorAiEngine } from './plugorai-engine';
+import { AgentUsageAudit, type AgentUsageOutcome } from './agent-usage-audit';
 
 class ExternalChatDto {
   @IsString() @MinLength(1) @MaxLength(8000) question!: string;
 }
 
 /** External API uses application credentials, not user sessions.
- * A persistent distributed rate limiter is required before multi-instance deployment.
+ * Distributed rate limiting is still required before multi-instance deployment.
  */
 @Controller('v1/external/agents')
 export class PlugorAiExternalController {
   private readonly credentials: PrismaApplicationCredentials;
   private readonly repository: PrismaAgentRepository;
   private readonly knowledge: AgentKnowledgeAccess;
+  private readonly audit: AgentUsageAudit;
   private readonly hits = new Map<string, { count: number; resetAt: number }>();
   constructor(private readonly prisma: PrismaService, private readonly rag: RagService, private readonly llm: LlmService, private readonly privacy: PrivacyService) {
     this.credentials = new PrismaApplicationCredentials(prisma);
     this.repository = new PrismaAgentRepository(prisma);
     this.knowledge = new AgentKnowledgeAccess(prisma);
+    this.audit = new AgentUsageAudit(prisma);
   }
 
   private limit(id: string): void {
@@ -56,14 +59,21 @@ export class PlugorAiExternalController {
       },
     });
     const engine = new PlugorAiEngine(gate, this.rag, this.llm, this.privacy, this.knowledge);
+    let outcome: AgentUsageOutcome = 'failed';
     try {
-      return await engine.answer({
+      const response = await engine.answer({
         access: { principalType: 'application', principalId: identity.applicationId, orgId: identity.orgId, agentId, action: 'chat' },
         question: dto.question,
       });
+      outcome = response.status;
+      return response;
     } catch (error) {
-      if (error instanceof Error && error.message === 'Access denied') throw new HttpException('Acesso negado.', HttpStatus.FORBIDDEN);
+      outcome = error instanceof Error && error.message === 'Access denied' ? 'denied' : 'failed';
+      if (outcome === 'denied') throw new HttpException('Acesso negado.', HttpStatus.FORBIDDEN);
       throw error;
+    } finally {
+      // Audit failures fail closed: do not silently report an unaudited successful call.
+      await this.audit.record({ orgId: identity.orgId, agentId, applicationId: identity.applicationId, outcome });
     }
   }
 }
