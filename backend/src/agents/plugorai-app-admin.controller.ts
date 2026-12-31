@@ -3,7 +3,7 @@ import { IsArray, IsBoolean, IsString, MaxLength, MinLength } from 'class-valida
 import { AuthGuard } from '../auth/auth.guard';
 import type { RequestLike } from '../auth/auth.types';
 import { PrismaService } from '../prisma/prisma.service';
-import { PrismaApplicationCredentials } from './prisma-application-credentials';
+import { createApplicationCredentialStore, type ApplicationCredentialStore } from './application-credential-storage';
 import { PrismaAgentRepository } from './prisma-agent-repository';
 import type { AgentAction } from './agent-access-policy';
 
@@ -27,10 +27,10 @@ class AppGrantDto {
 @Controller('v1/applications')
 @UseGuards(AuthGuard)
 export class PlugorAiAppAdminController {
-  private readonly credentials: PrismaApplicationCredentials;
+  private readonly credentials: ApplicationCredentialStore;
   private readonly agents: PrismaAgentRepository;
   constructor(private readonly prisma: PrismaService) {
-    this.credentials = new PrismaApplicationCredentials(prisma);
+    this.credentials = createApplicationCredentialStore(prisma);
     this.agents = new PrismaAgentRepository(prisma);
   }
   private async assertAdmin(req: RequestLike, orgId: string): Promise<void> {
@@ -39,30 +39,19 @@ export class PlugorAiAppAdminController {
     const member = await this.prisma.membership.findFirst({ where: { userId, orgId, active: true, role: { in: ['ADMIN', 'SUPER_ADMIN'] }, org: { status: 'active' } } });
     if (!member) throw new ForbiddenException('Acesso negado.');
   }
-
   @Post('issue')
   @Header('Cache-Control', 'no-store')
   async issue(@Body() dto: IssueDto, @Req() req: RequestLike) {
     await this.assertAdmin(req, dto.orgId);
     const expiry = new Date(dto.expiresAt);
-    if (!/^\d{4}-\d{2}-\d{2}T/.test(dto.expiresAt) || !Number.isFinite(expiry.getTime()) || expiry.getTime() <= Date.now() || expiry.getTime() > Date.now() + 90 * 86400000) {
-      throw new BadRequestException('Validade inválida (máximo 90 dias).');
-    }
-    // Token returned once; never logged or persisted in plaintext.
+    if (!/^\d{4}-\d{2}-\d{2}T/.test(dto.expiresAt) || !Number.isFinite(expiry.getTime()) || expiry.getTime() <= Date.now() || expiry.getTime() > Date.now() + 90 * 86400000) throw new BadRequestException('Validade inválida (máximo 90 dias).');
     return this.credentials.issue(dto.applicationId, dto.orgId, expiry);
   }
-
   @Post('revoke')
   async revoke(@Body() dto: RevokeDto, @Req() req: RequestLike) {
     await this.assertAdmin(req, dto.orgId);
-    const row = await this.prisma.setting.findUnique({ where: { key: `plugorai:credential:${dto.credentialId}` } });
-    if (!row) return { ok: false };
-    let stored: { orgId?: string };
-    try { stored = JSON.parse(row.value); } catch { throw new ForbiddenException('Acesso negado.'); }
-    if (stored.orgId !== dto.orgId) throw new ForbiddenException('Acesso negado.');
-    return { ok: await this.credentials.revoke(dto.credentialId) };
+    return { ok: await this.credentials.revoke(dto.credentialId, dto.orgId) };
   }
-
   @Post('grants')
   async grant(@Body() dto: AppGrantDto, @Req() req: RequestLike) {
     await this.assertAdmin(req, dto.orgId);
