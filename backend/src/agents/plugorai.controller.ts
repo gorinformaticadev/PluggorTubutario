@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Header, Param, Post, Req, UnauthorizedException, ForbiddenException, BadRequestException, UseGuards } from '@nestjs/common';
-import { IsArray, IsBoolean, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { IsArray, IsBoolean, IsString, MaxLength, MinLength } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import type { RequestLike } from '../auth/auth.types';
 import { PrismaService } from '../prisma/prisma.service';
@@ -39,14 +39,11 @@ export class PlugorAiController {
   private readonly repository: PrismaAgentRepository;
   private readonly gate: AgentAuthorizationGate;
   private readonly engine: PlugorAiEngine;
-  constructor(prisma: PrismaService, rag: RagService, llm: LlmService, privacy: PrivacyService) {
-    this.prisma = prisma;
+  constructor(private readonly prisma: PrismaService, rag: RagService, llm: LlmService, privacy: PrivacyService) {
     this.repository = new PrismaAgentRepository(prisma);
     this.gate = new AgentAuthorizationGate(this.repository);
     this.engine = new PlugorAiEngine(this.gate, rag, llm, privacy);
   }
-  private readonly prisma: PrismaService;
-
   private userId(req: RequestLike): string {
     const id = String(req.user?.id ?? '');
     if (!id) throw new UnauthorizedException('Não autenticado.');
@@ -79,9 +76,13 @@ export class PlugorAiController {
     return this.engine.answer({ access: { principalType: 'user', principalId: this.userId(req), orgId: dto.orgId, agentId, action: 'chat' }, question: dto.question });
   }
 
+  // Agent definitions are global in this transitional schema; only platform admins may modify them.
   @Post(':orgId/manage')
   async saveAgent(@Param('orgId') orgId: string, @Body() dto: AgentUpsertDto, @Req() req: RequestLike) {
-    await this.assertAdmin(this.userId(req), orgId);
+    const userId = this.userId(req);
+    await this.assertAdmin(userId, orgId);
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { role: true, active: true } });
+    if (!user?.active || user.role !== 'SUPER_ADMIN') throw new ForbiddenException('Somente administração da plataforma.');
     if (!/^[a-z][a-z0-9_-]{1,63}$/.test(dto.id)) throw new BadRequestException('ID inválido.');
     if (dto.allowedTools.length > 50 || dto.knowledgeScopes.length > 20) throw new BadRequestException('Limites excedidos.');
     await this.repository.saveAgent(dto);
@@ -94,6 +95,8 @@ export class PlugorAiController {
     const allowed: AgentAction[] = ['chat', 'read_knowledge', 'execute_tool', 'manage'];
     if (!dto.actions.every((action) => allowed.includes(action as AgentAction))) throw new BadRequestException('Ação inválida.');
     if (!(await this.repository.resolveAgent(agentId))) throw new BadRequestException('Agente inexistente.');
+    const recipient = await this.prisma.membership.findFirst({ where: { userId: dto.userId, orgId: dto.orgId, active: true, org: { status: 'active' } } });
+    if (!recipient) throw new BadRequestException('Usuário não pertence à organização.');
     await this.repository.saveGrant({ principalType: 'user', principalId: dto.userId, orgId: dto.orgId, agentId, actions: dto.actions as AgentAction[], active: dto.active });
     return { ok: true };
   }
