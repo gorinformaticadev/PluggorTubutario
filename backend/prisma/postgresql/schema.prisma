@@ -101,6 +101,7 @@ model Document {
   createdAt     DateTime @default(now())
   updatedAt   DateTime @updatedAt
   chunks      Chunk[]
+  plugorAgentDocuments PlugorAgentDocument[]
 }
 
 model Chunk {
@@ -482,4 +483,62 @@ model DeletionTombstone {
   deletionRequest DeletionRequest? @relation(fields: [deletionRequestId], references: [id], onDelete: SetNull)
 
   @@index([subjectType, subjectHash])
+}
+
+// PlugorAi multiagent normalized persistence.
+model PlugorAgent {
+  id               String   @id
+  name             String
+  description      String   @default("")
+  enabled          Boolean  @default(true)
+  knowledgeScopes  String   @default("[]")
+  allowedTools     String   @default("[]")
+  allowWebSearch   Boolean  @default(false)
+  requireCitations Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  grants           PlugorAgentGrant[]
+  documents        PlugorAgentDocument[]
+}
+
+model PlugorAgentGrant {
+  id            String   @id @default(cuid())
+  principalType String
+  principalId   String
+  orgId         String
+  agentId       String
+  actions       String   @default("[]")
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  agent         PlugorAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+
+  @@unique([principalType, principalId, orgId, agentId])
+  @@index([orgId, agentId])
+}
+
+model PlugorApplicationCredential {
+  id            String   @id
+  applicationId String
+  orgId         String
+  secretHash    String
+  active        Boolean  @default(true)
+  expiresAt     DateTime?
+  createdAt     DateTime @default(now())
+
+  @@index([orgId, applicationId])
+}
+
+model PlugorAgentDocument {
+  id         String   @id @default(cuid())
+  agentId    String
+  orgId      String
+  documentId String
+  enabled    Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  agent      PlugorAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@unique([agentId, orgId, documentId])
+  @@index([orgId, agentId])
 }
