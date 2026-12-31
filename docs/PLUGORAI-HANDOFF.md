@@ -33,10 +33,10 @@ Construir um núcleo reutilizável de agentes inteligentes independente de tribu
 - Nesta continuação, foi adicionada a tela `/agentes` com chat, concessões de usuários/aplicações, ACL de documentos e emissão/revogação de credenciais.
 - O chat PlugorAi agora armazena histórico por usuário/aplicação + organização + agente, admite pesquisa web/ferramentas somente com opt-in por pergunta, e passa respostas citadas por verificação semântica fail-closed. Também injeta até cinco memórias pessoais e cinco organizacionais elegíveis como contexto não factual, sempre mascaradas e explicitamente excluídas como evidência.
 - Há cotas distribuídas por aplicação em janelas de minuto/dia, persistidas em `PlugorUsageCounter`; os limites configuráveis são `PLUGORAI_RATE_LIMIT_PER_MINUTE` e `PLUGORAI_DAILY_REQUEST_LIMIT`.
-- Foram adicionadas migrações SQLite/PostgreSQL para contadores e conversas isoladas. Verificação local do deploy de todas as migrações SQLite em banco descartável e testes automatizados do backfill ocorreram nesta retomada. PostgreSQL para as novas migrações depende do check disparado no próximo push.
+- Foram adicionadas migrações SQLite/PostgreSQL para contadores e conversas isoladas. Verificação local do deploy de todas as migrações SQLite em banco descartável e testes automatizados do backfill ocorreram nesta retomada. PostgreSQL para as novas migrações depende dos checks da PR.
 - Validação mais recente deste worktree: build backend, build frontend e todos os testes locais executáveis passaram; `npm test` reportou 242 aprovados, 0 falhas e 45 testes de PostgreSQL/HTTP ignorados por dependerem do ambiente PostgreSQL configurado. Os dois schemas Prisma validaram e os clientes foram gerados.
 - `prisma migrate deploy` aplicou todas as 18 migrações em SQLite descartável; a verificação confirmou sete tabelas PlugorAi, duas estruturas de índice de quota e três FKs de conversa. O arquivo descartável foi removido.
-- Estado remoto consultado antes deste marco: PR #3 aberta e Draft, sem merge; HEAD remoto ainda `f3cd026b49a5d8034f900ba4b037505d54595a6b`. As alterações descritas aqui são locais até serem enviadas e passarem pela CI.
+- Estado remoto após o envio desta implementação: PR #3 aberta e Draft, sem merge; HEAD `ae7829c1699bf901a7054a82f7e8ff51e504ff36`. Os checks correspondentes ainda precisam ser acompanhados.
 
 ## Pendente (não afirmar concluído)
 
