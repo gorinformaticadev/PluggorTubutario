@@ -3,6 +3,7 @@ import type { AgentDefinition } from './agent-catalog';
 import type { AgentAccessRequest, AgentGrant, AgentAction } from './agent-access-policy';
 import type { AgentAuthorizationRepository } from './agent-authorization-gate';
 import { TRIBUTAI_AGENT } from './agent-catalog';
+import { NormalizedAgentRepository } from './normalized-agent-repository';
 
 const AGENT_ID = /^[a-z][a-z0-9_-]{1,63}$/;
 const ACTIONS: readonly AgentAction[] = ['chat', 'read_knowledge', 'execute_tool', 'manage'];
@@ -33,11 +34,19 @@ function parseGrant(raw: string, request: AgentAccessRequest): AgentGrant | unde
   } catch { return undefined; }
 }
 
-/** Transitional Setting persistence; malformed records never grant access. */
+/**
+ * Default Setting adapter; normalized mode is opt-in only after migrations and backfill.
+ * Never silently fall back to Setting when normalized mode fails: that could revive
+ * revoked grants or expose stale agent configuration.
+ */
 export class PrismaAgentRepository implements AgentAuthorizationRepository {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly normalized: NormalizedAgentRepository | null;
+  constructor(private readonly prisma: PrismaService, mode: 'setting' | 'normalized' = process.env.PLUGORAI_STORAGE_MODE === 'normalized' ? 'normalized' : 'setting') {
+    this.normalized = mode === 'normalized' ? new NormalizedAgentRepository(prisma) : null;
+  }
 
   async resolveAgent(id: string): Promise<AgentDefinition | undefined> {
+    if (this.normalized) return this.normalized.resolveAgent(id);
     if (!AGENT_ID.test(id)) return undefined;
     const row = await this.prisma.setting.findUnique({ where: { key: `plugorai:agent:${id}` } });
     if (!row) return id === TRIBUTAI_AGENT.id ? TRIBUTAI_AGENT : undefined;
@@ -46,6 +55,7 @@ export class PrismaAgentRepository implements AgentAuthorizationRepository {
   }
 
   async listAgents(): Promise<AgentDefinition[]> {
+    if (this.normalized) return this.normalized.listAgents();
     const rows = await this.prisma.setting.findMany({ where: { key: { startsWith: 'plugorai:agent:' } } });
     const agents = rows.map((r) => parseAgent(r.value)).filter((a): a is AgentDefinition => Boolean(a));
     if (!agents.some((a) => a.id === TRIBUTAI_AGENT.id)) agents.push(TRIBUTAI_AGENT);
@@ -53,12 +63,14 @@ export class PrismaAgentRepository implements AgentAuthorizationRepository {
   }
 
   async saveAgent(agent: AgentDefinition): Promise<void> {
+    if (this.normalized) return this.normalized.saveAgent(agent);
     if (!parseAgent(JSON.stringify(agent))) throw new Error('Invalid agent');
     const key = `plugorai:agent:${agent.id}`;
     await this.prisma.setting.upsert({ where: { key }, create: { key, value: JSON.stringify(agent) }, update: { value: JSON.stringify(agent) } });
   }
 
   async saveGrant(grant: AgentGrant): Promise<void> {
+    if (this.normalized) return this.normalized.saveGrant(grant);
     if (!grant.principalId || !grant.orgId || !grant.agentId ||
         !parseGrant(JSON.stringify(grant), { ...grant, action: 'chat' })) throw new Error('Invalid grant');
     const key = `plugorai:grant:${grant.principalType}:${grant.orgId}:${grant.agentId}:${grant.principalId}`;
@@ -66,6 +78,7 @@ export class PrismaAgentRepository implements AgentAuthorizationRepository {
   }
 
   async getGrants(request: AgentAccessRequest): Promise<readonly AgentGrant[]> {
+    if (this.normalized) return this.normalized.getGrants(request);
     const key = `plugorai:grant:${request.principalType}:${request.orgId}:${request.agentId}:${request.principalId}`;
     const row = await this.prisma.setting.findUnique({ where: { key } });
     const grant = row ? parseGrant(row.value, request) : undefined;
@@ -73,6 +86,7 @@ export class PrismaAgentRepository implements AgentAuthorizationRepository {
   }
 
   async assertPrincipalOrganization(request: AgentAccessRequest): Promise<void> {
+    if (this.normalized) return this.normalized.assertPrincipalOrganization(request);
     if (request.principalType === 'user') {
       const membership = await this.prisma.membership.findFirst({
         where: { userId: request.principalId, orgId: request.orgId, active: true, org: { status: 'active' } },
