@@ -6,10 +6,11 @@ import type { AgentTool } from './agent-tool-gateway';
 export interface KnowledgeSearchInput { query: string; limit: number }
 export interface KnowledgeSearchResult { chunkId: string; title: string; excerpt: string }
 
-/** Read-only knowledge skill. Never returns chunks without explicit agent ACL. */
+/** Read-only knowledge skill. Requires both execution and knowledge-read grants. */
 export class KnowledgeSearchTool implements AgentTool<KnowledgeSearchInput, KnowledgeSearchResult[]> {
   readonly name = 'knowledge_search';
   readonly readOnly = true;
+  readonly requiredActions = ['read_knowledge'] as const;
   constructor(private readonly rag: RagService, private readonly knowledge: AgentKnowledgeAccess, private readonly privacy: PrivacyService) {}
 
   validateInput(input: unknown): KnowledgeSearchInput {
