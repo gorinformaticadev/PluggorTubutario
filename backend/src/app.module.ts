@@ -23,20 +23,11 @@ import { ProposalsService } from './proposals/proposals.service';
 import { ProposalsController } from './proposals/proposals.controller';
 import { FiscalInvestigationService } from './agent/fiscal-investigation.service';
 import { FiscalEvidenceController } from './agent/fiscal-evidence.controller';
+import { PlugorAiController } from './agents/plugorai.controller';
 
 @Module({
-  imports: [
-    PrismaModule,
-    AuthModule,
-    OrganizationsModule,
-    MemoryModule,
-    AuditModule,
-    DeletionModule,
-    LlmModule,
-    AiModule,
-    GovernanceModule,
-  ],
-  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController, ProposalsController, FiscalEvidenceController],
+  imports: [PrismaModule, AuthModule, OrganizationsModule, MemoryModule, AuditModule, DeletionModule, LlmModule, AiModule, GovernanceModule],
+  controllers: [HealthController, AuthController, UsersController, DocumentsController, ChatController, AdminController, UpdatesController, BackupController, ProposalsController, FiscalEvidenceController, PlugorAiController],
   providers: [UsersService, PrivacyService, RagService, ProposalsService, FiscalInvestigationService],
 })
 export class AppModule {}
