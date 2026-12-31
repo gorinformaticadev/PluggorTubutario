@@ -25,23 +25,22 @@ Construir um núcleo reutilizável de agentes inteligentes independente de tribu
 - Validação local atual: build backend/frontend passaram; `npm test` reportou 247 aprovados, 0 falhas e 45 testes de PostgreSQL/HTTP ignorados por dependerem do ambiente configurado. Ambos os schemas Prisma validaram e os clientes foram gerados.
 - Todas as 19 migrações SQLite foram aplicadas em banco descartável; foram confirmadas oito tabelas PlugorAi, índices e FKs de conversa/memória. O arquivo foi removido.
 - Backfill exercitado em outra base descartável com fixtures sintéticas: dry-run, apply e repetição passaram com zero rejeições. Grant revogado, ACL desabilitada, credencial, `Setting` preservado e idempotência foram verificados. Nenhum banco de aplicação foi alterado.
-- CI no HEAD anterior passou para frontend, backend/SQLite e PostgreSQL 17; os novos modelos/migrações de memória precisam de CI no próximo HEAD.
+- PR #3 verificada aberta e Draft, sem merge. HEAD `c42f44b412bc83ba1ab56f57e59fcac55e649f03`; os checks de frontend, backend/SQLite e PostgreSQL 17, incluindo as migrações de memória, passaram.
 
 ## Pendente (não afirmar concluído)
 
-1. Verificar os checks da PR no HEAD atual, incluindo a migração PostgreSQL mais recente.
-2. Fazer revisão humana de segurança e homologação end-to-end com provedores/modelos configurados.
-3. Os limites de requisição são configurados por ambiente e se aplicam por aplicação; não há ajuste individual de cota na UI. O executor segue somente leitura.
-4. Avaliar relevância de memória com usuários; memórias gerais elegíveis continuam compartilháveis entre agentes, ainda que mascaradas e excluídas como evidência.
-5. Avaliar o verificador semântico contra casos tributários rotulados; o gate falha fechado mas não certifica correção jurídica.
-6. Nenhum deploy ou ativação de `normalized` está autorizado sem revisão e aprovação explícitas.
+1. Fazer revisão humana de segurança e homologação end-to-end com provedores/modelos configurados.
+2. Os limites de requisição são configurados por ambiente e se aplicam por aplicação; não há ajuste individual de cota na UI. O executor segue somente leitura.
+3. Avaliar relevância de memória com usuários; memórias gerais elegíveis continuam compartilháveis entre agentes, ainda que mascaradas e excluídas como evidência.
+4. Avaliar o verificador semântico contra casos tributários rotulados; o gate falha fechado mas não certifica correção jurídica.
+5. Nenhum deploy ou ativação de `normalized` está autorizado sem revisão e aprovação explícitas.
 
 ## Procedimento de retomada em outro computador ou conversa
 
 1. Na primeira resposta, **entregar ao usuário um relatório**: objetivo, estado confirmado da PR, último commit, o que já foi implementado, pendências e próximo passo. Não afirmar que a IA lembra automaticamente de outra conversa.
 2. Ler este arquivo no HEAD da branch e consultar a PR #3, seus commits, diff e checks. Se houver divergência, o código e a PR mais recentes prevalecem; atualizar este relatório.
 3. Trabalhar exclusivamente na branch `feat/plugorai-multiagent-foundation`; preservar `main`. Antes de editar, ler os arquivos relevantes. Não duplicar componentes existentes.
-4. Próximo trabalho recomendado: acompanhar os checks no HEAD enviado, revisar a implementação e permanecer sem merge/deploy.
+4. Próximo trabalho recomendado: revisão humana de segurança/homologação e permanência sem merge/deploy até aprovação explícita.
 5. Fazer commits rastreáveis na mesma branch/PR. Relatar SHA real, alterações, testes efetivamente realizados ou não e pendências. Não declarar funcionalidade pronta sem build/testes.
 6. Após completar implementação, preparar roteiro para o agente local executar testes finais e devolver resultados; corrigir falhas antes de pedir merge.
 
