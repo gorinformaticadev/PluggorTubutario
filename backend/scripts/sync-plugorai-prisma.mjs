@@ -19,6 +19,7 @@ model PlugorAgent {
   grants           PlugorAgentGrant[]
   documents        PlugorAgentDocument[]
   conversations    PlugorAgentConversation[]
+  memories         PlugorAgentMemory[]
 }
 
 model PlugorAgentGrant {
@@ -111,6 +112,28 @@ model PlugorAgentMessage {
 }
 
 `;
+const agentMemoryModel = `
+// Personal and organization memories scoped to a specific agent.
+model PlugorAgentMemory {
+  id              String   @id @default(cuid())
+  scopeType       String
+  scopeId         String
+  orgId           String
+  agentId         String
+  ownerUserId     String?
+  createdByUserId String?
+  title           String?
+  content         String
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  organization    Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  agent           PlugorAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  owner           User? @relation("PlugorAgentMemoryOwner", fields: [ownerUserId], references: [id], onDelete: Cascade)
+  creator         User? @relation("PlugorAgentMemoryCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@index([scopeType, scopeId, orgId, agentId, updatedAt], map: "PlugorAgentMemory_scope_updatedAt_idx")
+}
+`;
 
 /** Pure transform; refuses partially applied schemas instead of silently corrupting them. */
 export function synchronizeSchema(source) {
@@ -132,10 +155,27 @@ export function synchronizeSchema(source) {
     throw new Error('Partially synchronized conversation schema');
   }
   if (existingConversations.length === 0) output = output.trimEnd() + '\n' + conversationModels;
+  const memoryMatch = /\bmodel\s+PlugorAgentMemory\s*\{[\s\S]*?\n\}/.exec(output);
+  if (memoryMatch) {
+    const requiredFields = ['id', 'scopeType', 'scopeId', 'orgId', 'agentId', 'ownerUserId', 'createdByUserId', 'title', 'content', 'createdAt', 'updatedAt', 'organization', 'agent', 'owner', 'creator'];
+    if (requiredFields.some((field) => !new RegExp(`\\b${field}\\??\\s+`).test(memoryMatch[0]))) {
+      throw new Error('Partially synchronized agent memory schema');
+    }
+  } else {
+    output = output.trimEnd() + '\n' + agentMemoryModel;
+  }
   const relations = [
     ['User', 'plugorAgentConversations PlugorAgentConversation[]'],
     ['Organization', 'plugorAgentConversations PlugorAgentConversation[]'],
     ['PlugorAgent', 'conversations PlugorAgentConversation[]'],
+    ['PlugorAgent', 'memories PlugorAgentMemory[]'],
+    ['Organization', 'plugorAgentMemories PlugorAgentMemory[]'],
+    ['User', 'plugorAgentMemoriesOwned PlugorAgentMemory[] @relation("PlugorAgentMemoryOwner")'],
+    ['User', 'plugorAgentMemoriesCreated PlugorAgentMemory[] @relation("PlugorAgentMemoryCreator")'],
+    ['PlugorAgentMemory', 'organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)'],
+    ['PlugorAgentMemory', 'agent PlugorAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)'],
+    ['PlugorAgentMemory', 'owner User? @relation("PlugorAgentMemoryOwner", fields: [ownerUserId], references: [id], onDelete: Cascade)'],
+    ['PlugorAgentMemory', 'creator User? @relation("PlugorAgentMemoryCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)'],
     ['PlugorAgentConversation', 'userId String?'],
     ['PlugorAgentConversation', 'organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)'],
     ['PlugorAgentConversation', 'agent PlugorAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)'],

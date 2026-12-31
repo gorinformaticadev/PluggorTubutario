@@ -1,5 +1,5 @@
 import { Body, Controller, Delete, Get, Header, Param, Post, Query, Req, UnauthorizedException, ForbiddenException, BadRequestException, UseGuards } from '@nestjs/common';
-import { IsArray, IsBoolean, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { IsArray, IsBoolean, IsIn, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import type { RequestLike } from '../auth/auth.types';
 import { PrismaService } from '../prisma/prisma.service';
@@ -11,6 +11,7 @@ import { AgentAuthorizationGate } from './agent-authorization-gate';
 import { createAgentKnowledgeStore, type AgentKnowledgeStore } from './agent-knowledge-storage';
 import { PlugorAiEngine } from './plugorai-engine';
 import { ScopedAgentConversations, type AgentConversationScope } from './scoped-agent-conversations';
+import { ScopedAgentMemories, type AgentMemoryType } from './scoped-agent-memories';
 import { createAgentToolGateway } from './agent-tool-registry';
 import type { AgentDefinition } from './agent-catalog';
 import type { AgentAction } from './agent-access-policy';
@@ -42,6 +43,11 @@ class DocumentGrantDto {
   @IsString() @MinLength(1) @MaxLength(100) orgId!: string;
   @IsString() @MinLength(1) @MaxLength(100) documentId!: string;
 }
+class AgentMemoryDto {
+  @IsString() @IsIn(['user', 'organization']) scopeType!: AgentMemoryType;
+  @IsOptional() @IsString() @MaxLength(120) title?: string;
+  @IsString() @MinLength(1) @MaxLength(2000) content!: string;
+}
 
 @Controller('v1/agents')
 @UseGuards(AuthGuard)
@@ -51,12 +57,14 @@ export class PlugorAiController {
   private readonly knowledge: AgentKnowledgeStore;
   private readonly engine: PlugorAiEngine;
   private readonly conversations: ScopedAgentConversations;
+  private readonly memories: ScopedAgentMemories;
   constructor(private readonly prisma: PrismaService, rag: RagService, llm: LlmService, private readonly privacy: PrivacyService) {
     this.repository = new PrismaAgentRepository(prisma);
     this.gate = new AgentAuthorizationGate(this.repository);
     this.knowledge = createAgentKnowledgeStore(prisma);
     this.engine = new PlugorAiEngine(this.gate, rag, llm, privacy, this.knowledge, createAgentToolGateway(prisma, rag, privacy));
     this.conversations = new ScopedAgentConversations(prisma);
+    this.memories = new ScopedAgentMemories(prisma, privacy);
   }
   private userId(req: RequestLike): string {
     const id = String(req.user?.id ?? '');
@@ -78,7 +86,7 @@ export class PlugorAiController {
     await this.gate.assertAllowed({ ...scope, action: 'chat' });
     return scope;
   }
-  private async memoryContext(userId: string, orgId: string): Promise<string[]> {
+  private async memoryContext(userId: string, scope: AgentConversationScope): Promise<string[]> {
     const now = new Date();
     const [personal, organizational] = await Promise.all([
       this.prisma.userMemory.findMany({
@@ -87,7 +95,7 @@ export class PlugorAiController {
           status: 'active',
           sensitivity: 'normal',
           deletedAt: null,
-          OR: [{ originOrgId: null }, { originOrgId: orgId }],
+          OR: [{ originOrgId: null }, { originOrgId: scope.orgId }],
           AND: [
             { validFrom: { lte: now } },
             { OR: [{ validUntil: null }, { validUntil: { gte: now } }] },
@@ -99,7 +107,7 @@ export class PlugorAiController {
         select: { title: true, content: true },
       }),
       this.prisma.organizationMemory.findMany({
-        where: { orgId, status: 'active', deletedAt: null },
+        where: { orgId: scope.orgId, status: 'active', deletedAt: null },
         orderBy: { updatedAt: 'desc' },
         take: 5,
         select: { title: true, content: true },
@@ -115,7 +123,7 @@ export class PlugorAiController {
         remaining -= text.length;
       }
     }
-    return output;
+    return [...await this.memories.context(scope), ...output].slice(0, 10);
   }
   @Get(':orgId')
   @Header('Cache-Control', 'no-store')
@@ -165,7 +173,7 @@ export class PlugorAiController {
     if (!maskedQuestion) throw new BadRequestException('Informe uma pergunta.');
     const conversation = await this.conversations.open(scope, dto.conversationId, maskedQuestion);
     await this.conversations.addUserMessage(conversation.id, maskedQuestion);
-    const memory = await this.memoryContext(userId, dto.orgId);
+    const memory = await this.memoryContext(userId, scope);
     const answer = await this.engine.answer({
       access: { ...scope, action: 'chat' },
       question: dto.question,
@@ -206,6 +214,39 @@ export class PlugorAiController {
     const scope: AgentConversationScope = { principalType: 'user', principalId: userId, orgId, agentId };
     await this.repository.assertPrincipalOrganization({ ...scope, action: 'chat' });
     return { deleted: await this.conversations.delete(scope, conversationId) };
+  }
+  @Get(':agentId/memories')
+  @Header('Cache-Control', 'no-store')
+  async listMemories(@Param('agentId') agentId: string, @Query('orgId') orgId: string, @Req() req: RequestLike) {
+    const scope = await this.authorizeChat(this.userId(req), orgId, agentId);
+    return { memories: await this.memories.list(scope) };
+  }
+  @Post(':agentId/memories')
+  @Header('Cache-Control', 'no-store')
+  async createMemory(
+    @Param('agentId') agentId: string,
+    @Query('orgId') orgId: string,
+    @Body() dto: AgentMemoryDto,
+    @Req() req: RequestLike,
+  ) {
+    const userId = this.userId(req);
+    const scope = await this.authorizeChat(userId, orgId, agentId);
+    if (dto.scopeType === 'organization') await this.assertAdmin(userId, orgId);
+    return { memory: await this.memories.create(scope, userId, dto) };
+  }
+  @Delete(':agentId/memories/:memoryId')
+  @Header('Cache-Control', 'no-store')
+  async deleteMemory(
+    @Param('agentId') agentId: string,
+    @Param('memoryId') memoryId: string,
+    @Query('orgId') orgId: string,
+    @Req() req: RequestLike,
+  ) {
+    const userId = this.userId(req);
+    const scope = await this.authorizeChat(userId, orgId, agentId);
+    const memory = await this.memories.get(scope, memoryId);
+    if (memory.scopeType === 'organization') await this.assertAdmin(userId, orgId);
+    return { deleted: await this.memories.delete(scope, memoryId, memory.scopeType) };
   }
   @Post(':orgId/manage')
   async saveAgent(@Param('orgId') orgId: string, @Body() dto: AgentUpsertDto, @Req() req: RequestLike) {

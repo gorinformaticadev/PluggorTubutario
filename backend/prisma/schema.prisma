@@ -26,6 +26,8 @@ model User {
   userMemories          UserMemory[]
   deletionRequests      DeletionRequest[]
   plugorAgentConversations PlugorAgentConversation[]
+  plugorAgentMemoriesOwned PlugorAgentMemory[] @relation("PlugorAgentMemoryOwner")
+  plugorAgentMemoriesCreated PlugorAgentMemory[] @relation("PlugorAgentMemoryCreator")
 }
 
 model TermAcceptance {
@@ -68,6 +70,7 @@ model Organization {
   auditEvents AuditEvent[]
   deletionRequests DeletionRequest[]
   plugorAgentConversations PlugorAgentConversation[]
+  plugorAgentMemories PlugorAgentMemory[]
 }
 
 model Membership {
@@ -501,6 +504,7 @@ model PlugorAgent {
   grants           PlugorAgentGrant[]
   documents        PlugorAgentDocument[]
   conversations PlugorAgentConversation[]
+  memories PlugorAgentMemory[]
 }
 
 model PlugorAgentGrant {
@@ -587,4 +591,25 @@ model PlugorAgentMessage {
   conversation   PlugorAgentConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
   @@unique([conversationId, position])
+}
+
+// Personal and organization memories scoped to a specific agent.
+model PlugorAgentMemory {
+  id              String   @id @default(cuid())
+  scopeType       String
+  scopeId         String
+  orgId           String
+  agentId         String
+  ownerUserId     String?
+  createdByUserId String?
+  title           String?
+  content         String
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  organization    Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  agent           PlugorAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+
+  @@index([scopeType, scopeId, orgId, agentId, updatedAt], map: "PlugorAgentMemory_scope_updatedAt_idx")
+  owner User? @relation("PlugorAgentMemoryOwner", fields: [ownerUserId], references: [id], onDelete: Cascade)
+  creator User? @relation("PlugorAgentMemoryCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)
 }

@@ -1,9 +1,9 @@
 # PlugorAi: normalized persistence rollout (not yet ready for deployment)
 
-Checkpoint (2026-12-31): both Prisma schemas include normalized agents, scoped conversations, and usage counters; both schemas validate and clients generate. All SQLite migrations were deployed to a disposable database and checked for seven PlugorAi tables, conversation foreign keys, and quota indexes. Automated isolated tests exercise backfill dry-run/apply/repeat, credential and grant state, and Setting preservation. No application database was changed; normalized storage remains opt-in. PostgreSQL validation for the newest migrations must complete in CI before enabling normalized storage.
+Checkpoint (2026-12-31): both Prisma schemas include normalized agents, scoped conversations/memories, and usage counters; both schemas validate and clients generate. All 19 SQLite migrations were deployed to a disposable database and checked for eight PlugorAi tables, foreign keys, and quota indexes. Automated isolated tests exercise backfill dry-run/apply/repeat, credential and grant state, and Setting preservation. No application database was changed; normalized storage remains opt-in. PostgreSQL validation for the newest migrations must complete in CI before enabling normalized storage.
 
 1. Back up the isolated database and verify the backup can be restored.
-2. Validate both Prisma schemas with the normalized agent, grant, credential, document-ACL, quota, conversation, and message models (already done for this branch; repeat after schema changes).
+2. Validate both Prisma schemas with the normalized agent, grant, credential, document-ACL, quota, conversation, message, and agent-memory models (already done for this branch; repeat after schema changes).
 3. Generate Prisma clients for SQLite and PostgreSQL and verify schema drift is absent (already generated for this branch; repeat after schema changes).
 4. Apply the corresponding migration to a disposable PostgreSQL database and verify schema drift, indexes, FKs, and types.
 5. Run `node scripts/backfill-plugorai.mjs` (dry-run, read-only) against an isolated migrated database and inspect counts/rejections.

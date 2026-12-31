@@ -20,6 +20,7 @@ test('all SQLite PlugorAi migrations install scoped conversation and quota const
     '20261231100000_plugorai_usage_counters',
     '20261231110000_plugorai_conversations',
     '20261231120000_plugorai_conversation_order',
+    '20261231130000_plugorai_agent_memories',
   ]) {
     db.exec(readFileSync(path.join(backend, `prisma/migrations/${migration}/migration.sql`), 'utf8'));
   }
@@ -28,6 +29,7 @@ test('all SQLite PlugorAi migrations install scoped conversation and quota const
   assert.equal(indexes.length, 2);
   const foreignKeys = db.prepare('PRAGMA foreign_key_list("PlugorAgentConversation")').all();
   assert.equal(foreignKeys.length, 3);
+  assert.equal(db.prepare('PRAGMA foreign_key_list("PlugorAgentMemory")').all().length, 4);
   db.prepare('INSERT INTO "Organization" ("id") VALUES (?)').run('org-1');
   db.prepare('INSERT INTO "User" ("id") VALUES (?)').run('user-1');
   db.prepare('INSERT INTO "PlugorAgent" ("id", "name") VALUES (?, ?)').run('agent-1', 'Agent');

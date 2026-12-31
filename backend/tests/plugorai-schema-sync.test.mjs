@@ -14,6 +14,7 @@ test('schema sync adds four models and document back-reference', () => {
     'PlugorUsageCounter',
     'PlugorAgentConversation',
     'PlugorAgentMessage',
+    'PlugorAgentMemory',
   ]) {
     assert.match(output, new RegExp(`model ${name} \\{`));
   }
@@ -37,5 +38,12 @@ test('schema sync rejects partial conversation models', () => {
   assert.throws(
     () => synchronizeSchema(fixture + '\nmodel PlugorAgentConversation { id String @id }'),
     /Partially synchronized conversation schema/,
+  );
+});
+
+test('schema sync rejects partial agent memory models', () => {
+  assert.throws(
+    () => synchronizeSchema(fixture + '\nmodel PlugorAgentMemory { id String @id }'),
+    /Partially synchronized agent memory schema/,
   );
 });

@@ -42,6 +42,7 @@ type AgentAnswer = {
 };
 type ConversationSummary = { id: string; title: string; updatedAt: string };
 type ConversationMessage = { role: 'user' | 'assistant'; content: string; sources: AgentAnswer['sources'] };
+type AgentMemory = { id: string; scopeType: 'user' | 'organization'; title: string | null; content: string; updatedAt: string };
 
 function organizationList(payload: unknown): Organization[] {
   if (!Array.isArray(payload)) return [];
@@ -77,6 +78,8 @@ export default function AgentsManager({ isPlatformAdmin }: { isPlatformAdmin: bo
   const [conversationId, setConversationId] = useState('');
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [conversationMessages, setConversationMessages] = useState<ConversationMessage[]>([]);
+  const [agentMemories, setAgentMemories] = useState<AgentMemory[]>([]);
+  const [agentMemoryForm, setAgentMemoryForm] = useState({ scopeType: 'user' as 'user' | 'organization', title: '', content: '' });
   const [question, setQuestion] = useState('');
   const [allowWebSearch, setAllowWebSearch] = useState(false);
   const [allowTools, setAllowTools] = useState(false);
@@ -186,6 +189,21 @@ export default function AgentsManager({ isPlatformAdmin }: { isPlatformAdmin: bo
       `/api/v1/agents/${encodeURIComponent(agentId)}/conversations?orgId=${encodeURIComponent(orgId)}`,
     ).then((result) => setConversations(result.conversations))
       .catch((err: unknown) => setError(err instanceof Error ? err.message : 'Falha ao carregar conversas.'));
+  }, [orgId, agentId, canChat]);
+
+  useEffect(() => {
+    setAgentMemories([]);
+    setAgentMemoryForm({ scopeType: 'user', title: '', content: '' });
+    if (!orgId || !agentId || !canChat) return;
+    let active = true;
+    apiFetch<{ memories: AgentMemory[] }>(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/memories?orgId=${encodeURIComponent(orgId)}`,
+    ).then((result) => {
+      if (active) setAgentMemories(result.memories);
+    }).catch((err: unknown) => {
+      if (active) setError(err instanceof Error ? err.message : 'Falha ao carregar memórias do agente.');
+    });
+    return () => { active = false; };
   }, [orgId, agentId, canChat]);
 
   async function runAction(action: () => Promise<unknown>, message: string) {
@@ -299,6 +317,52 @@ export default function AgentsManager({ isPlatformAdmin }: { isPlatformAdmin: bo
       setSuccess('Conversa excluída.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao excluir conversa.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveAgentMemory(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!orgId || !agentId || !agentMemoryForm.content.trim()) return;
+    setSaving(true);
+    setError('');
+    setSuccess('');
+    try {
+      const result = await apiFetch<{ memory: AgentMemory }>(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/memories?orgId=${encodeURIComponent(orgId)}`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            scopeType: agentMemoryForm.scopeType,
+            title: agentMemoryForm.title.trim() || undefined,
+            content: agentMemoryForm.content.trim(),
+          }),
+        },
+      );
+      setAgentMemories((items) => [result.memory, ...items]);
+      setAgentMemoryForm((form) => ({ ...form, title: '', content: '' }));
+      setSuccess('Memória do agente salva.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao salvar memória do agente.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function deleteAgentMemory(memory: AgentMemory) {
+    if (!window.confirm('Excluir esta memória contextual?')) return;
+    setSaving(true);
+    setError('');
+    try {
+      await apiFetch(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/memories/${encodeURIComponent(memory.id)}?orgId=${encodeURIComponent(orgId)}`,
+        { method: 'DELETE' },
+      );
+      setAgentMemories((items) => items.filter((item) => item.id !== memory.id));
+      setSuccess('Memória do agente excluída.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao excluir memória do agente.');
     } finally {
       setSaving(false);
     }
@@ -509,6 +573,51 @@ export default function AgentsManager({ isPlatformAdmin }: { isPlatformAdmin: bo
                   ))}
                 </ul>
               ) : null}
+            </div>
+          ) : null}
+          {canChat ? (
+            <div className="stack">
+              <div>
+                <h3>Memória contextual deste agente</h3>
+                <p className="hint">Memórias pessoais são privadas; as organizacionais são compartilhadas com quem tem acesso ao agente. Elas são mascaradas e não servem como evidência factual.</p>
+              </div>
+              {agentMemories.length ? (
+                <ul className="list">
+                  {agentMemories.map((memory) => (
+                    <li className="item" key={memory.id}>
+                      <span>
+                        <strong>{memory.scopeType === 'user' ? 'Pessoal' : 'Organizacional'}</strong>
+                        {memory.title ? ` · ${memory.title}` : ''}
+                        <br />{memory.content}
+                      </span>
+                      {(memory.scopeType === 'user' || canManage) ? (
+                        <button className="btn btn-danger-ghost" type="button" onClick={() => void deleteAgentMemory(memory)} disabled={saving}>Excluir</button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="hint">Nenhuma memória específica para este agente.</p>}
+              <form className="form" onSubmit={saveAgentMemory}>
+                <label className="field">Escopo
+                  <select
+                    value={agentMemoryForm.scopeType}
+                    onChange={(event) => setAgentMemoryForm((form) => ({
+                      ...form,
+                      scopeType: event.target.value === 'organization' ? 'organization' : 'user',
+                    }))}
+                  >
+                    <option value="user">Pessoal</option>
+                    {canManage ? <option value="organization">Organizacional</option> : null}
+                  </select>
+                </label>
+                <label className="field">Título (opcional)
+                  <input value={agentMemoryForm.title} onChange={(event) => setAgentMemoryForm((form) => ({ ...form, title: event.target.value }))} maxLength={120} />
+                </label>
+                <label className="field">Memória
+                  <textarea value={agentMemoryForm.content} onChange={(event) => setAgentMemoryForm((form) => ({ ...form, content: event.target.value }))} maxLength={2000} required />
+                </label>
+                <button className="btn" type="submit" disabled={saving || !agentMemoryForm.content.trim()}>Salvar memória</button>
+              </form>
             </div>
           ) : null}
         </section>
