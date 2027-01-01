@@ -14,6 +14,7 @@ export interface LlmGenerateOptions {
   provider?: LlmProvider;
   /** Propósito na central de IA (chat_base, chat_web, chat_general, fallback...). */
   purpose?: string;
+  signal?: AbortSignal;
 }
 
 export type LlmContentPart =
@@ -363,6 +364,9 @@ export class LlmService {
     const timeoutMs = options.timeoutMs ?? this.configuredTimeoutMs ?? 240000;
     await this.acquire();
     const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (options.signal?.aborted) controller.abort();
+    else options.signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       if (provider === 'openai') {
@@ -397,6 +401,7 @@ export class LlmService {
       throw err;
     } finally {
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort', abort);
       this.release();
     }
   }
@@ -421,6 +426,9 @@ export class LlmService {
     const timeoutMs = options.timeoutMs ?? this.configuredTimeoutMs ?? 240000;
     await this.acquire();
     const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (options.signal?.aborted) controller.abort();
+    else options.signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let res: Response;
     try {
@@ -446,6 +454,7 @@ export class LlmService {
       }
     } catch (err) {
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort', abort);
       this.release();
       throw err;
     }
@@ -516,6 +525,7 @@ export class LlmService {
       throw err;
     } finally {
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort', abort);
       this.release();
     }
   }
@@ -536,7 +546,7 @@ export class LlmService {
       try {
         const adapter = this.adapterFor(candidate, purpose);
         const timeoutMs = Math.min(options.timeoutMs ?? candidate.provider.timeoutMs, candidate.provider.timeoutMs || 240000);
-        for await (const token of adapter.chatStream!(candidate.provider, messages, model, timeoutMs)) {
+        for await (const token of adapter.chatStream!(candidate.provider, messages, model, timeoutMs, options.signal)) {
           emitted = true;
           yield token;
         }
@@ -551,6 +561,7 @@ export class LlmService {
         });
         return;
       } catch (err) {
+        if (options.signal?.aborted) throw err;
         const message = sanitizeError(err, [candidate.provider.apiKey]);
         errors.push(message);
         this.logger.warn(`IA stream (${purpose}) falhou em "${candidate.provider.name}": ${message}`);

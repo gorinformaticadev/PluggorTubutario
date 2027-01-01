@@ -147,6 +147,21 @@ model KnowledgeProposal {
   @@index([proposedByUserId])
 }
 
+model KnowledgeGapSignal {
+  id             String   @id @default(cuid())
+  scopeKey       String
+  questionHash   String
+  occurrences    Int      @default(1)
+  firstSeenAt    DateTime @default(now())
+  lastSeenAt     DateTime @default(now())
+  lastProposedAt DateTime?
+  claimToken     String?
+  claimExpiresAt DateTime?
+
+  @@unique([scopeKey, questionHash])
+  @@index([lastSeenAt])
+}
+
 model Conversation {
   id        String    @id @default(cuid())
   userId    String

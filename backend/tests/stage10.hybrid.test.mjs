@@ -13,6 +13,7 @@ import { OrganizationsService } from '../dist/organizations/organizations.servic
 import { AuditService } from '../dist/audit/audit.service.js';
 import { ProposalsService } from '../dist/proposals/proposals.service.js';
 import { LlmService } from '../dist/llm/llm.service.js';
+import { DecisionEngine } from '../dist/chat/decision-engine.js';
 
 const BACKEND = path.resolve('.');
 let TMP_DIR = '';
@@ -25,6 +26,7 @@ const ENV_KEYS = [
   'SEARXNG_URL', 'BRAVE_SEARCH_API_KEY', 'TAVILY_API_KEY',
   'LLM_PROVIDER', 'LLM_API_BASE_URL', 'LLM_API_KEY', 'LLM_MODEL', 'LLM_FAST_MODEL',
   'LLM_EMBED_PROVIDER', 'LLM_MAX_CONCURRENCY', 'LLM_MAX_QUEUE', 'LLM_TIMEOUT_MS', 'LLM_EMBED_TIMEOUT_MS',
+  'AI_CREDENTIALS_KEY',
 ];
 const ORIGINAL_ENV = {};
 
@@ -185,8 +187,9 @@ test('Stage10 Web: parser do DuckDuckGo extrai múltiplos resultados e filtra UR
   }
 });
 
-test('Stage10 Chat: sem documento usa resposta geral e cria proposta para revisão', async () => {
+test('Stage10 Chat: sem documento responde geral e só propõe lacuna após recorrência', async () => {
   process.env.WEB_SEARCH_ENABLED = 'false';
+  process.env.AI_CREDENTIALS_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
   const user = await createUser();
   const llm = fakeLlm({ chat: async () => 'A capital da França é Paris. Resposta geral.' });
   const rag = new RagService(prisma, llm);
@@ -196,17 +199,108 @@ test('Stage10 Chat: sem documento usa resposta geral e cria proposta para revis�
   const proposals = new ProposalsService(prisma, orgs, audit, rag);
   const controller = new ChatController(rag, prisma, orgs, privacy, proposals);
 
-  const res = await controller.send(
-    { message: 'Qual é a capital da França?' },
-    { user: { id: user.id } },
-  );
-  assert.equal(res.mode, 'general');
-  assert.ok(res.reply.includes('Paris'));
-  assert.ok(res.proposalId, 'deve criar proposta de conhecimento');
-  const proposal = await prisma.knowledgeProposal.findUnique({ where: { id: res.proposalId } });
-  assert.equal(proposal.status, 'pending_review');
-  assert.equal(proposal.origin, 'general');
-  delete process.env.WEB_SEARCH_ENABLED;
+  try {
+    const responses = [];
+    for (let i = 0; i < 4; i++) {
+      responses.push(await controller.send(
+        { message: 'Qual é a capital da França?' },
+        { user: { id: user.id } },
+      ));
+    }
+    assert.equal(responses[0].mode, 'general');
+    assert.ok(responses[0].reply.includes('Paris'));
+    assert.equal(responses[0].proposalId, undefined);
+    assert.ok(responses[2].proposalId, 'deve criar proposta após três ocorrências no escopo do usuário');
+    assert.equal(responses[3].proposalId, undefined, 'cooldown impede propostas duplicadas');
+    const proposal = await prisma.knowledgeProposal.findUnique({ where: { id: responses[2].proposalId } });
+    assert.equal(proposal.status, 'pending_review');
+    assert.equal(proposal.origin, 'general');
+    const signal = await prisma.knowledgeGapSignal.findFirst({ where: { scopeKey: `user:${user.id}` } });
+    assert.equal(signal.occurrences, 4);
+    assert.match(signal.questionHash, /^[a-f0-9]{64}$/);
+  } finally {
+    delete process.env.WEB_SEARCH_ENABLED;
+    delete process.env.AI_CREDENTIALS_KEY;
+  }
+});
+
+test('Stage10.2 Decision Engine: classifica social, conhecimento geral, pesquisa atual e pede contexto fiscal', () => {
+  const engine = new DecisionEngine();
+  assert.equal(engine.classify('Oi, tudo bem?').route, 'direct');
+  assert.equal(engine.classify('O que é uma nota fiscal?').route, 'internal-first');
+  assert.equal(engine.classify('Qual é a capital da França?').route, 'general');
+  assert.equal(engine.classify('Qual CST devo usar?').route, 'clarify');
+  assert.equal(engine.classify('Pesquise a legislação tributária vigente na internet.').route, 'web-first');
+});
+
+test('Stage10.2 Decision Engine: social, geral e esclarecimento não consultam recuperação', async () => {
+  const user = await createUser();
+  const calls = { internal: 0, web: 0 };
+  const fakeRag = {
+    personaPrompt: async () => undefined,
+    search: async () => { calls.internal++; return []; },
+    searchWeb: async () => { calls.web++; return []; },
+    generateDirect: async () => 'Olá! Como posso ajudar?',
+    generateGeneral: async () => 'Resposta conceitual.',
+  };
+  const controller = new ChatController(fakeRag, prisma, new OrganizationsService(prisma, new AuditService(prisma)), new PrivacyService());
+  assert.equal((await controller.send({ message: 'Oi' }, { user: { id: user.id } })).mode, 'direct');
+  assert.equal((await controller.send({ message: 'Qual é a capital da França?' }, { user: { id: user.id } })).mode, 'general');
+  const clarification = await controller.send({ message: 'Qual CST devo usar?' }, { user: { id: user.id } });
+  assert.equal(clarification.mode, 'clarify');
+  assert.match(clarification.reply, /descrição e finalidade/i);
+  assert.deepEqual(calls, { internal: 0, web: 0 });
+});
+
+test('Stage10.2 Chat: consulta tributária compara base interna e fonte web quando disponíveis', async () => {
+  const user = await createUser();
+  const internal = { chunkId: 'internal-1', content: 'Regra da base', score: 0.8, documentTitle: 'Manual interno', source: null, documentType: 'knowledge' };
+  const external = { chunkId: 'web-1', content: 'Regra publicada', score: 0.9, documentTitle: 'Fonte oficial', source: 'https://receita.gov.br/regra', documentType: 'web' };
+  const fakeRag = {
+    personaPrompt: async () => undefined,
+    search: async () => [internal],
+    searchWeb: async () => [external],
+    generateHybrid: async () => 'Comparei as duas fontes.',
+  };
+  const controller = new ChatController(fakeRag, prisma, new OrganizationsService(prisma, new AuditService(prisma)), new PrivacyService());
+  const result = await controller.send({ message: 'Como calcular o ICMS?' }, { user: { id: user.id } });
+  assert.equal(result.mode, 'hybrid');
+  assert.deepEqual(result.sources.map((source) => source.kind), ['base', 'web']);
+});
+
+test('Stage10.2 RAG: prompt híbrido cita as mesmas etiquetas B/W expostas às fontes', () => {
+  const rag = new RagService(prisma, fakeLlm());
+  const messages = rag.buildHybridMessages('pergunta', [
+    { chunkId: 'internal-1', content: 'Regra da base', score: 0.8, documentTitle: 'Manual interno', source: null, documentType: 'knowledge' },
+  ], [
+    { chunkId: 'web-1', content: 'Regra publicada', score: 0.9, documentTitle: 'Fonte oficial', source: 'https://receita.gov.br/regra', documentType: 'web' },
+  ]);
+  assert.match(messages[0].content, /\[B1\].*Manual interno/);
+  assert.match(messages[0].content, /\[W1\].*Fonte oficial/);
+  assert.match(messages[0].content, /cite cada afirmação com seus identificadores/i);
+});
+
+test('Stage10.2 Organizações: só membros ativos veem orgs e ADMIN pode listar/remover vínculos', async () => {
+  const orgAdmin = await createUser();
+  const member = await createUser();
+  const inactiveMember = await createUser();
+  const audit = new AuditService(prisma);
+  const orgs = new OrganizationsService(prisma, audit);
+  const organization = await prisma.organization.create({ data: { name: `Org ${Date.now()}`, slug: `org-${Date.now()}` } });
+  await prisma.membership.create({ data: { userId: orgAdmin.id, orgId: organization.id, role: 'ADMIN', active: true } });
+  await prisma.membership.create({ data: { userId: member.id, orgId: organization.id, role: 'USER', active: true } });
+  await prisma.membership.create({ data: { userId: inactiveMember.id, orgId: organization.id, role: 'USER', active: false } });
+  const hidden = await prisma.organization.create({
+    data: { name: `Inactive ${Date.now()}`, slug: `inactive-${Date.now()}`, status: 'inactive' },
+  });
+  await prisma.membership.create({ data: { userId: orgAdmin.id, orgId: hidden.id, role: 'ADMIN', active: true } });
+
+  assert.deepEqual((await orgs.listUserOrgs(orgAdmin.id)).map((item) => item.orgId), [organization.id]);
+  const members = await orgs.listMembers(orgAdmin.id, organization.id);
+  assert.deepEqual(members.map((item) => item.userId).sort(), [member.id, orgAdmin.id].sort());
+  await assert.rejects(() => orgs.listMembers(member.id, organization.id), /Permissão insuficiente/);
+  assert.deepEqual(await orgs.removeOrganizationMember(orgAdmin.id, member.id, organization.id), { removed: true });
+  await assert.rejects(() => orgs.removeOrganizationMember(orgAdmin.id, orgAdmin.id, organization.id), /pelo menos um administrador/i);
 });
 
 test('Stage10 Chat: streaming emite eventos meta, sources, token e done', async () => {

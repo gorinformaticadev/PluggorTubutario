@@ -20,7 +20,9 @@ import { PrismaService } from '../prisma/prisma.service';
 import { OrganizationsService } from '../organizations/organizations.service';
 import { PrivacyService } from '../privacy/privacy.service';
 import { ProposalsService } from '../proposals/proposals.service';
-import { detectSmallTalk } from '../ai/small-talk';
+import { DecisionEngine, type DecisionPlan } from './decision-engine';
+import { createHmac, randomUUID } from 'crypto';
+import { hasCredentialsKey, readCredentialsKey } from '../ai/credential-crypto';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -135,12 +137,15 @@ const TEXT_EXTENSIONS = new Set([
   '.js', '.ts', '.jsx', '.tsx', '.css', '.sql', '.sh', '.bat', '.ps1', '.py', '.java', '.cs', '.php', '.rb', '.go',
 ]);
 
-type AnswerMode = 'base' | 'web' | 'general' | 'direct' | 'none';
+type AnswerMode = 'base' | 'web' | 'hybrid' | 'general' | 'direct' | 'clarify' | 'none';
 
 @Controller('chat')
 @UseGuards(AuthGuard)
 export class ChatController {
   private readonly logger = new Logger('ChatController');
+  private readonly decisionEngine = new DecisionEngine();
+  private warnedMissingGapKey = false;
+  private lastGapCleanupAt = 0;
 
   constructor(
     private readonly rag: RagService,
@@ -212,28 +217,78 @@ export class ChatController {
     safeMessage: string,
     history: ChatTurn[],
     effectiveOrgId: string | null,
-  ): Promise<{ context: SearchResult[]; webResults: SearchResult[]; mode: AnswerMode }> {
-    const orgIds = effectiveOrgId ? [effectiveOrgId] : [];
-    // Seleção variável: usa o limite padrão do RAG (RAG_TOP_K) e o orçamento de contexto.
-    const context = await this.rag.search(safeMessage, undefined, history, {
-      orgIds,
-      orgId: effectiveOrgId ?? undefined,
-    });
-    if (context.length > 0) {
-      return { context, webResults: [], mode: 'base' };
+    onPhase?: (phase: 'internal_search' | 'web_search' | 'evidence_review') => void,
+  ): Promise<{ context: SearchResult[]; webResults: SearchResult[]; mode: AnswerMode; decision: DecisionPlan }> {
+    const decision = this.decisionEngine.classify(safeMessage);
+    if (decision.route === 'clarify') {
+      return { context: [], webResults: [], mode: 'clarify', decision };
     }
-    // Sem trecho na base: tenta pesquisa externa automatica.
-    if (this.rag && typeof (this.rag as any).searchWeb === 'function') {
+    if (decision.route === 'direct') {
+      return { context: [], webResults: [], mode: 'direct', decision };
+    }
+    if (decision.route === 'general') {
+      return { context: [], webResults: [], mode: 'general', decision };
+    }
+
+    const orgIds = effectiveOrgId ? [effectiveOrgId] : [];
+    const searchInternal = async () => {
+      onPhase?.('internal_search');
+      return this.rag.search(safeMessage, undefined, history, {
+        orgIds,
+        orgId: effectiveOrgId ?? undefined,
+      });
+    };
+    const searchWeb = async () => {
+      onPhase?.('web_search');
+      if (typeof (this.rag as any).searchWeb !== 'function') return [];
+      return this.rag.searchWeb(safeMessage);
+    };
+
+    if (decision.route === 'web-first') {
+      let webResults: SearchResult[] = [];
       try {
-        const webResults = await this.rag.searchWeb(safeMessage);
-        if (webResults.length > 0) {
-          return { context: [], webResults, mode: 'web' };
-        }
+        webResults = await searchWeb();
       } catch {
-        // segue para resposta geral
+        webResults = [];
+      }
+      let context: SearchResult[] = [];
+      if (decision.intent === 'tax' || decision.intent === 'internal' || webResults.length === 0) {
+        context = await searchInternal();
+      }
+      onPhase?.('evidence_review');
+      if (context.length > 0 && webResults.length > 0) return { context, webResults, mode: 'hybrid', decision };
+      if (webResults.length > 0) return { context: [], webResults, mode: 'web', decision };
+      if (context.length > 0) return { context, webResults: [], mode: 'base', decision };
+      return { context: [], webResults: [], mode: 'general', decision };
+    }
+
+    let context: SearchResult[] = [];
+    context = await searchInternal();
+    if (context.length > 0) {
+      onPhase?.('evidence_review');
+      if (decision.intent === 'tax' && typeof (this.rag as any).searchWeb === 'function') {
+        let webResults: SearchResult[] = [];
+        try {
+          webResults = await searchWeb();
+        } catch {
+          webResults = [];
+        }
+        if (webResults.length > 0) return { context, webResults, mode: 'hybrid', decision };
+      }
+      return { context, webResults: [], mode: 'base', decision };
+    }
+
+    let webResults: SearchResult[] = [];
+    if (typeof (this.rag as any).searchWeb === 'function') {
+      try {
+        webResults = await searchWeb();
+      } catch {
+        webResults = [];
       }
     }
-    return { context: [], webResults: [], mode: 'general' };
+    onPhase?.('evidence_review');
+    if (webResults.length > 0) return { context: [], webResults, mode: 'web', decision };
+    return { context: [], webResults: [], mode: 'general', decision };
   }
 
   private mapSources(context: SearchResult[], webResults: SearchResult[]) {
@@ -258,11 +313,68 @@ export class ChatController {
     if (!this.proposals || (mode !== 'web' && mode !== 'general')) {
       return undefined;
     }
-    // Conversa social não deve gerar proposta de conhecimento.
-    if (detectSmallTalk(safeMessage)) {
-      return undefined;
-    }
+    let claim: { scopeKey: string; questionHash: string; claimToken: string } | undefined;
     try {
+      const normalizedQuestion = safeMessage
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, ' ')
+        .trim()
+        .slice(0, 1000);
+      if (normalizedQuestion.length < 12) return undefined;
+      if (!hasCredentialsKey()) {
+        if (!this.warnedMissingGapKey) {
+          this.logger.warn('Propostas recorrentes desativadas: AI_CREDENTIALS_KEY não configurada.');
+          this.warnedMissingGapKey = true;
+        }
+        return undefined;
+      }
+      const scopeKey = effectiveOrgId ? `org:${effectiveOrgId}` : `user:${userId}`;
+      const questionHash = createHmac('sha256', readCredentialsKey())
+        .update(`tributai:knowledge-gap:v1:${scopeKey}:${normalizedQuestion}`)
+        .digest('hex');
+      const now = new Date();
+      const retentionStart = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+      if (Date.now() - this.lastGapCleanupAt > 24 * 60 * 60 * 1000) {
+        await this.prisma.knowledgeGapSignal.deleteMany({
+          where: { lastSeenAt: { lt: new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000) } },
+        });
+        this.lastGapCleanupAt = Date.now();
+      }
+      let signal = await this.prisma.knowledgeGapSignal.upsert({
+        where: { scopeKey_questionHash: { scopeKey, questionHash } },
+        create: { scopeKey, questionHash, occurrences: 1, firstSeenAt: now, lastSeenAt: now },
+        update: { occurrences: { increment: 1 }, lastSeenAt: now },
+      });
+      if (signal.lastSeenAt < retentionStart) {
+        await this.prisma.knowledgeGapSignal.updateMany({
+          where: { scopeKey, questionHash, lastSeenAt: { lt: retentionStart } },
+          data: { occurrences: 1, firstSeenAt: now, lastSeenAt: now, lastProposedAt: null, claimToken: null, claimExpiresAt: null },
+        });
+        return undefined;
+      }
+      if (!signal || signal.occurrences < 3) return undefined;
+
+      const cooldownEnd = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+      const claimToken = randomUUID();
+      const claimed = await this.prisma.knowledgeGapSignal.updateMany({
+        where: {
+          scopeKey,
+          questionHash,
+          occurrences: { gte: 3 },
+          OR: [
+            { claimToken: null, lastProposedAt: null },
+            { claimToken: null, lastProposedAt: { lt: cooldownEnd } },
+            { claimExpiresAt: { lt: now }, lastProposedAt: null },
+            { claimExpiresAt: { lt: now }, lastProposedAt: { lt: cooldownEnd } },
+          ],
+        },
+        data: { claimToken, claimExpiresAt: new Date(now.getTime() + 2 * 60 * 1000) },
+      });
+      if (claimed.count !== 1) return undefined;
+      claim = { scopeKey, questionHash, claimToken };
+
       const created = await this.proposals.create({
         userId,
         orgId: effectiveOrgId,
@@ -273,8 +385,26 @@ export class ChatController {
         question: safeMessage,
         sources: sources.map((s) => ({ title: s.title, url: s.url, kind: s.kind })),
       });
+      try {
+        await this.prisma.knowledgeGapSignal.updateMany({
+          where: { scopeKey, questionHash, claimToken },
+          data: { lastProposedAt: now, claimToken: null, claimExpiresAt: null },
+        });
+      } catch (err) {
+        this.logger.error(`Proposta criada, mas não foi possível registrar o cooldown: ${err instanceof Error ? err.message : 'erro'}`);
+      }
       return (created as any)?.id;
     } catch (err) {
+      if (claim) {
+        try {
+          await this.prisma.knowledgeGapSignal.updateMany({
+            where: { ...claim },
+            data: { claimToken: null, claimExpiresAt: null },
+          });
+        } catch (releaseError) {
+          this.logger.error(`Falha ao liberar reserva de proposta: ${releaseError instanceof Error ? releaseError.message : 'erro'}`);
+        }
+      }
       this.logger.warn(`Falha ao propor conhecimento: ${err instanceof Error ? err.message : 'erro'}`);
       return undefined;
     }
@@ -297,9 +427,13 @@ export class ChatController {
     context: SearchResult[],
     webResults: SearchResult[],
     mode: AnswerMode,
+    decision: DecisionPlan,
     persona?: string,
     images?: string[],
   ): Promise<string> {
+    if (mode === 'clarify') {
+      return decision.clarification ?? 'Preciso de mais contexto para responder com segurança.';
+    }
     if (mode === 'direct') {
       if (typeof (this.rag as any).generateDirect === 'function') {
         return this.rag.generateDirect(safeMessage, history, persona, images);
@@ -317,6 +451,13 @@ export class ChatController {
         return this.rag.generateFromWeb(safeMessage, webResults, history, persona, images);
       }
       return this.rag.generate(safeMessage, webResults, history, persona, images);
+    }
+    if (mode === 'hybrid' && context.length > 0 && webResults.length > 0) {
+      const rag: any = this.rag;
+      if (typeof rag.generateHybrid === 'function') {
+        return rag.generateHybrid(safeMessage, context, webResults, history, persona, images);
+      }
+      return rag.generateFromWeb(safeMessage, [...context, ...webResults], history, persona, images);
     }
     if (mode === 'general' && typeof (this.rag as any).generateGeneral === 'function') {
       return this.rag.generateGeneral(safeMessage, history, persona, images);
@@ -410,11 +551,8 @@ export class ChatController {
     const { conversationId, history, effectiveOrgId } = await this.prepareConversation(dto, userId, safeFinal);
 
     const persona = await this.loadPersona();
-    const smallTalk = detectSmallTalk(safeFinal);
-    const { context, webResults, mode } = smallTalk
-      ? { context: [] as SearchResult[], webResults: [] as SearchResult[], mode: 'direct' as AnswerMode }
-      : await this.resolveAnswer(safeFinal, history, effectiveOrgId);
-    const rawReply = await this.produceText(safeFinal, history, context, webResults, mode, persona, processed.images);
+    const { context, webResults, mode, decision } = await this.resolveAnswer(safeFinal, history, effectiveOrgId);
+    const rawReply = await this.produceText(safeFinal, history, context, webResults, mode, decision, persona, processed.images);
     const reply = this.privacy.mask(rawReply).masked;
     const sources = this.mapSources(context, webResults);
 
@@ -428,17 +566,23 @@ export class ChatController {
       mode,
       sources,
     );
-    return { reply, conversationId, sources, persisted, mode, ...(proposalId ? { proposalId } : {}) };
+    return { reply, conversationId, sources, persisted, mode, intent: decision.intent, ...(proposalId ? { proposalId } : {}) };
   }
 
   @Post('stream')
   async stream(@Body() dto: ChatDto, @Req() req: RequestLike, @Res() res: any) {
+    const clientAbort = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) clientAbort.abort();
+    };
+    if (typeof res.on === 'function') res.on('close', onClientClose);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     const writeEvent = (event: string, data: Record<string, unknown>) => {
       try {
+        if (clientAbort.signal.aborted || res.writableEnded || res.destroyed) return;
         res.write(`data: ${JSON.stringify({ event, ...data })}\n\n`);
       } catch {
         // conexao encerrada pelo cliente
@@ -461,34 +605,55 @@ export class ChatController {
       writeEvent('meta', { conversationId });
 
       const persona = await this.loadPersona();
-      const smallTalk = detectSmallTalk(safeMessage);
-      const { context, webResults, mode } = smallTalk
-        ? { context: [] as SearchResult[], webResults: [] as SearchResult[], mode: 'direct' as AnswerMode }
-        : await this.resolveAnswer(safeMessage, history, effectiveOrgId);
+      writeEvent('status', { stage: 'analyzing', message: 'Analisando pergunta.' });
+      const { context, webResults, mode, decision } = await this.resolveAnswer(
+        safeMessage,
+        history,
+        effectiveOrgId,
+        (phase) => {
+          const messages = {
+            internal_search: ['internal_search', 'Consultando a base interna.'],
+            web_search: ['web_search', 'Pesquisando fontes externas.'],
+            evidence_review: ['evidence_review', 'Verificando as evidências encontradas.'],
+          } as const;
+          const [stage, message] = messages[phase];
+          writeEvent('status', { stage, message });
+        },
+      );
+      if (clientAbort.signal.aborted) return;
       const sources = this.mapSources(context, webResults);
-      writeEvent('sources', { sources, mode });
+      writeEvent('sources', { sources, mode, intent: decision.intent });
 
       let rawReply = '';
+      if (mode === 'clarify') {
+        rawReply = decision.clarification ?? 'Preciso de mais contexto para responder com segurança.';
+        writeEvent('token', { token: rawReply });
+      }
       const ragAny: any = this.rag;
       const usingStream = typeof ragAny.streamReply === 'function';
-      if (usingStream) {
+      if (!rawReply && usingStream) {
         let messages: any[] | null = null;
         if (mode === 'base') messages = this.rag.buildContextMessages(safeMessage, context, history, persona, processed.images);
         else if (mode === 'web') messages = this.rag.buildWebMessages(safeMessage, webResults, history, persona, processed.images);
+        else if (mode === 'hybrid' && typeof ragAny.buildHybridMessages === 'function') {
+          messages = ragAny.buildHybridMessages(safeMessage, context, webResults, history, persona, processed.images);
+        }
         else if (mode === 'general') messages = this.rag.buildGeneralMessages(safeMessage, history, persona, processed.images);
         else if (mode === 'direct' && typeof ragAny.buildDirectMessages === 'function') {
           messages = ragAny.buildDirectMessages(safeMessage, history, persona, processed.images);
         }
         if (messages && messages.length > 0) {
-          const purpose = mode === 'base' ? 'chat_base' : mode === 'web' ? 'chat_web' : 'chat_general';
-          for await (const token of this.rag.streamReply(messages, purpose)) {
+          writeEvent('status', { stage: 'composing', message: 'Elaborando resposta com o contexto disponível.' });
+          const purpose = mode === 'base' ? 'chat_base' : mode === 'web' || mode === 'hybrid' ? 'chat_web' : 'chat_general';
+          for await (const token of this.rag.streamReply(messages, purpose, clientAbort.signal)) {
             rawReply += token;
             writeEvent('token', { token: this.privacy.mask(token).masked });
           }
         }
       }
       if (!rawReply) {
-        const text = await this.produceText(safeMessage, history, context, webResults, mode, persona, processed.images);
+        writeEvent('status', { stage: 'composing', message: 'Elaborando resposta com o contexto disponível.' });
+        const text = await this.produceText(safeMessage, history, context, webResults, mode, decision, persona, processed.images);
         rawReply = text;
         writeEvent('token', { token: this.privacy.mask(text).masked });
       }
@@ -508,6 +673,7 @@ export class ChatController {
         conversationId,
         sources,
         mode,
+        intent: decision.intent,
         persisted,
         ...(proposalId ? { proposalId } : {}),
       });
@@ -515,6 +681,8 @@ export class ChatController {
       this.logger.warn(`Stream falhou: ${err instanceof Error ? err.message : 'erro'}`);
       writeEvent('error', { message: 'Falha ao processar a resposta.' });
     } finally {
+      if (typeof res.off === 'function') res.off('close', onClientClose);
+      else if (typeof res.removeListener === 'function') res.removeListener('close', onClientClose);
       try {
         res.end();
       } catch {

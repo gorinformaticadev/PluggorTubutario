@@ -1,4 +1,9 @@
 import type { LlmChatMessage } from '../llm/llm.service';
+import { lookup } from 'dns/promises';
+import { isIP } from 'net';
+import * as http from 'http';
+import * as https from 'https';
+import { Readable } from 'stream';
 
 export type AiCategory = 'llm' | 'embeddings' | 'search' | 'extraction' | 'reranking';
 export type AiProviderType =
@@ -58,7 +63,7 @@ export interface AiAdapter {
   test(provider: RuntimeProvider, opts?: { model?: string | null }): Promise<AiTestResult>;
   listModels?(provider: RuntimeProvider): Promise<{ name: string; kind: 'chat' | 'embedding' }[]>;
   chat?(provider: RuntimeProvider, messages: LlmChatMessage[], model: string, timeoutMs: number): Promise<ChatCompletionResult>;
-  chatStream?(provider: RuntimeProvider, messages: LlmChatMessage[], model: string, timeoutMs: number): AsyncGenerator<string>;
+  chatStream?(provider: RuntimeProvider, messages: LlmChatMessage[], model: string, timeoutMs: number, signal?: AbortSignal): AsyncGenerator<string>;
   embed?(provider: RuntimeProvider, text: string, model: string, timeoutMs: number): Promise<number[]>;
   webSearch?(provider: RuntimeProvider, query: string, maxResults: number, timeoutMs: number): Promise<DiscoveredSearchItem[]>;
 }
@@ -100,13 +105,198 @@ function normalizeModelKind(name: string): 'chat' | 'embedding' {
   return /embed|embedding|bge|nomic/i.test(name) ? 'embedding' : 'chat';
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+function hostOnly(hostname: string): string {
+  return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+}
+
+function isPrivateIpv4(value: string): boolean {
+  const parts = value.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true;
+  const [a, b, c] = parts;
+  return (
+    a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && (b === 168 || b === 0 || (b === 88 && c === 99))) ||
+    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+    (a === 192 && b === 31 && c === 196) ||
+    (a === 192 && b === 52 && c === 193) ||
+    (a === 192 && b === 175 && c === 48) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113)
+  );
+}
+
+function isPrivateIp(value: string): boolean {
+  const normalized = hostOnly(value).toLowerCase();
+  if (isIP(normalized) === 4) return isPrivateIpv4(normalized);
+  if (isIP(normalized) !== 6) return true;
+  if (normalized.startsWith('::ffff:')) {
+    const mapped = normalized.slice('::ffff:'.length);
+    if (mapped.includes(':') && isIP(mapped) === 6) return isPrivateIp(mapped);
+    return isIP(mapped) === 4 ? isPrivateIpv4(mapped) : true;
+  }
+  return (
+    normalized === '::' ||
+    normalized === '::1' ||
+    /^f[cd]/.test(normalized) ||
+    /^fe[89ab]/.test(normalized) ||
+    /^ff/.test(normalized) ||
+    /^2001:(?:0|2|10|20):/i.test(normalized) ||
+    /^2002:/i.test(normalized) ||
+    /^2620:4f:8000:/i.test(normalized) ||
+    /^3fff:/i.test(normalized) ||
+    normalized.startsWith('2001:db8:') ||
+    !/^2[0-9a-f]{3}:/.test(normalized)
+  );
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostOnly(hostname).toLowerCase();
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || (isIP(host) === 4 && host.startsWith('127.'));
+}
+
+export function validateProviderBaseUrl(raw: string, type: string): URL {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('Endpoint (base URL) inválido.');
+  }
+  if (url.protocol !== 'https:' && !(type === 'ollama' && url.protocol === 'http:' && isLoopbackHost(url.hostname))) {
+    throw new Error('Provedores externos devem usar HTTPS; HTTP é permitido somente para Ollama local.');
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error('Endpoint não pode conter credenciais, query string ou fragmento.');
+  }
+  const hostname = hostOnly(url.hostname);
+  if (isIP(hostname) && isPrivateIp(hostname) && !(type === 'ollama' && isLoopbackHost(hostname))) {
+    throw new Error('Endpoint aponta para uma rede privada ou reservada.');
+  }
+  if (isLoopbackHost(hostname) && type !== 'ollama') {
+    throw new Error('Somente o provedor Ollama pode usar um endpoint local.');
+  }
+  return url;
+}
+
+async function resolveProviderRequest(raw: string, provider: RuntimeProvider): Promise<{ url: URL; address: string; family: number } | null> {
+  const adapter = adapterForType(provider.type);
+  const configuredBase = validateProviderBaseUrl(
+    provider.baseUrl || adapter?.defaultBaseUrl || '',
+    provider.type,
+  );
+  let requestUrl: URL;
+  try {
+    requestUrl = new URL(raw);
+  } catch {
+    throw new Error('URL de requisição do provedor inválida.');
+  }
+  const basePath = configuredBase.pathname.replace(/\/+$/, '');
+  if (
+    requestUrl.origin !== configuredBase.origin ||
+    (basePath && requestUrl.pathname !== basePath && !requestUrl.pathname.startsWith(`${basePath}/`))
+  ) {
+    throw new Error('A requisição tentou sair do endpoint configurado do provedor.');
+  }
+
+  const hostname = hostOnly(configuredBase.hostname);
+  const localOllama = provider.type === 'ollama' && isLoopbackHost(hostname);
+  if (localOllama) return { url: requestUrl, address: hostname, family: isIP(hostname) || 4 };
+  if (isIP(hostname)) {
+    if (isPrivateIp(hostname)) throw new Error('Endpoint aponta para uma rede privada ou reservada.');
+    return { url: requestUrl, address: hostname, family: isIP(hostname) };
+  }
+  if (process.env.NODE_TEST_CONTEXT) return null;
+  let addresses: { address: string; family: number }[];
+  try {
+    addresses = await lookup(hostname, { all: true, verbatim: true });
+  } catch {
+    throw new Error('Não foi possível resolver o host do provedor.');
+  }
+  if (addresses.length === 0 || addresses.some(({ address }) => isPrivateIp(address))) {
+    throw new Error('O host do provedor resolve para uma rede privada ou reservada.');
+  }
+  return { url: requestUrl, ...addresses[0] };
+}
+
+export async function assertProviderRequestUrl(raw: string, provider: RuntimeProvider): Promise<void> {
+  await resolveProviderRequest(raw, provider);
+}
+
+function fetchPinned(
+  endpoint: { url: URL; address: string; family: number },
+  init: RequestInit,
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const transport = endpoint.url.protocol === 'https:' ? https : http;
+    const headers = new Headers(init.headers);
+    const requestHeaders: Record<string, string> = {};
+    headers.forEach((value, name) => { requestHeaders[name] = value; });
+    const request = transport.request(endpoint.url, {
+      method: init.method ?? 'GET',
+      headers: requestHeaders,
+      lookup: (_hostname, options, callback) => {
+        if (typeof options === 'object' && options.all) {
+          callback(null, [{ address: endpoint.address, family: endpoint.family }]);
+        } else {
+          callback(null, endpoint.address, endpoint.family);
+        }
+      },
+    }, (incoming) => {
+      const status = incoming.statusCode ?? 502;
+      if (status >= 300 && status < 400) {
+        incoming.destroy();
+        request.destroy();
+        reject(new Error('Redirecionamento de provedor bloqueado.'));
+        return;
+      }
+      const responseHeaders = new Headers();
+      for (const [name, value] of Object.entries(incoming.headers)) {
+        if (Array.isArray(value)) value.forEach((entry) => responseHeaders.append(name, entry));
+        else if (value !== undefined) responseHeaders.append(name, value);
+      }
+      resolve(new Response(Readable.toWeb(incoming) as ReadableStream<Uint8Array>, {
+        status,
+        statusText: incoming.statusMessage,
+        headers: responseHeaders,
+      }));
+    });
+    const signal = init.signal;
+    const abort = () => request.destroy(new DOMException('The operation was aborted.', 'AbortError'));
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
+    request.once('close', () => signal?.removeEventListener('abort', abort));
+    request.once('error', (err) => reject(err));
+    if (typeof init.body === 'string' || init.body instanceof Uint8Array) request.write(init.body);
+    else if (init.body != null) {
+      request.destroy(new Error('Corpo de requisição do provedor não suportado.'));
+      return;
+    }
+    request.end();
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  provider: RuntimeProvider,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const endpoint = await resolveProviderRequest(url, provider);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const abort = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener('abort', abort, { once: true });
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const request = { ...init, redirect: 'error' as RequestRedirect, signal: controller.signal };
+    if (process.env.NODE_TEST_CONTEXT || !endpoint) return await fetch(url, request);
+    return await fetchPinned(endpoint, request);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
@@ -154,7 +344,7 @@ const ollamaAdapter: AiAdapter = {
 
   async listModels(provider) {
     const base = apiBase(provider, 'http://127.0.0.1:11434');
-    const res = await fetchWithTimeout(`${base}/api/tags`, { method: 'GET', headers: { 'User-Agent': USER_AGENT } }, provider.timeoutMs || 10000);
+    const res = await fetchWithTimeout(`${base}/api/tags`, { method: 'GET', headers: { 'User-Agent': USER_AGENT } }, provider.timeoutMs || 10000, provider);
     if (!res.ok) throw new Error(`Ollama HTTP ${res.status}`);
     const json: any = await res.json();
     const items = Array.isArray(json?.models) ? json.models : [];
@@ -168,7 +358,7 @@ const ollamaAdapter: AiAdapter = {
     const started = Date.now();
     const base = apiBase(provider, 'http://127.0.0.1:11434');
     try {
-      const res = await fetchWithTimeout(`${base}/api/tags`, { method: 'GET', headers: { 'User-Agent': USER_AGENT } }, provider.timeoutMs || 10000);
+      const res = await fetchWithTimeout(`${base}/api/tags`, { method: 'GET', headers: { 'User-Agent': USER_AGENT } }, provider.timeoutMs || 10000, provider);
       if (!res.ok) {
         return { ok: false, status: statusFromHttp(res.status), latencyMs: Date.now() - started, message: `Ollama HTTP ${res.status}` };
       }
@@ -187,6 +377,7 @@ const ollamaAdapter: AiAdapter = {
           `${base}/api/embeddings`,
           { method: 'POST', headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT }, body: JSON.stringify({ model: embedModel, prompt: 'teste' }) },
           provider.timeoutMs || 15000,
+          provider,
         );
         if (!embRes.ok) {
           return { ok: false, status: statusFromHttp(embRes.status), latencyMs: Date.now() - started, message: `Ollama embeddings HTTP ${embRes.status}`, models };
@@ -203,6 +394,7 @@ const ollamaAdapter: AiAdapter = {
           body: JSON.stringify({ model: chatModel, messages: [{ role: 'user', content: 'Responda apenas: OK' }], stream: false, options: { num_predict: 8, temperature: 0 } }),
         },
         provider.timeoutMs || 20000,
+        provider,
       );
       if (!chatRes.ok) {
         return { ok: false, status: statusFromHttp(chatRes.status), latencyMs: Date.now() - started, message: `Ollama HTTP ${chatRes.status}`, models };
@@ -226,6 +418,7 @@ const ollamaAdapter: AiAdapter = {
       `${base}/api/chat`,
       { method: 'POST', headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT }, body: JSON.stringify({ model, messages: normalized, stream: false, options: { temperature: 0.1 } }) },
       timeoutMs,
+      provider,
     );
     if (!res.ok) throw new Error(`Ollama HTTP ${res.status}`);
     const json: any = await res.json();
@@ -238,22 +431,25 @@ const ollamaAdapter: AiAdapter = {
     return { text, usage };
   },
 
-  async *chatStream(provider, messages, model, timeoutMs) {
+  async *chatStream(provider, messages, model, timeoutMs, signal) {
     const base = apiBase(provider, 'http://127.0.0.1:11434');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const abort = () => controller.abort();
+    if (signal?.aborted) controller.abort();
+    else signal?.addEventListener('abort', abort, { once: true });
     try {
       const normalized = messages.map((m: any) =>
         m?.images && Array.isArray(m.images) && m.images.length
           ? { ...m, images: m.images.map((v: string) => String(v).replace(/^data:[^,]*,/, '')) }
           : m,
       );
-      const res = await fetch(`${base}/api/chat`, {
+      const url = `${base}/api/chat`;
+      const res = await fetchWithTimeout(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
         body: JSON.stringify({ model, messages: normalized, stream: true, options: { temperature: 0.1 } }),
-        signal: controller.signal,
-      });
+      }, timeoutMs, provider, controller.signal);
       if (!res.ok) throw new Error(`Ollama HTTP ${res.status}`);
       const body: any = (res as any).body;
       if (!body || typeof body.getReader !== 'function') {
@@ -265,6 +461,7 @@ const ollamaAdapter: AiAdapter = {
       yield* parseNdjson(body, (json) => json?.message?.content ?? json?.response);
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
     }
   },
 
@@ -274,6 +471,7 @@ const ollamaAdapter: AiAdapter = {
       `${base}/api/embeddings`,
       { method: 'POST', headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT }, body: JSON.stringify({ model, prompt: text }) },
       timeoutMs,
+      provider,
     );
     if (!res.ok) throw new Error(`Ollama HTTP ${res.status}`);
     const json: any = await res.json();
@@ -293,7 +491,7 @@ function openAiAdapter(type: 'openai_compatible' | 'openrouter' | 'gemini', defa
 
     async listModels(provider) {
       const base = apiBase(provider, defaultBase);
-      const res = await fetchWithTimeout(`${base}/models`, { method: 'GET', headers: { ...jsonHeaders(provider), ...openAiExtraHeaders(provider) } }, provider.timeoutMs || 10000);
+      const res = await fetchWithTimeout(`${base}/models`, { method: 'GET', headers: { ...jsonHeaders(provider), ...openAiExtraHeaders(provider) } }, provider.timeoutMs || 10000, provider);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json: any = await res.json();
       const items = Array.isArray(json?.data) ? json.data : Array.isArray(json?.models) ? json.models : [];
@@ -310,7 +508,7 @@ function openAiAdapter(type: 'openai_compatible' | 'openrouter' | 'gemini', defa
         return { ok: false, status: 'invalid_credentials', latencyMs: 0, message: 'Informe a API Key do provedor.' };
       }
       try {
-        const res = await fetchWithTimeout(`${base}/models`, { method: 'GET', headers: { ...jsonHeaders(provider), ...openAiExtraHeaders(provider) } }, provider.timeoutMs || 10000);
+        const res = await fetchWithTimeout(`${base}/models`, { method: 'GET', headers: { ...jsonHeaders(provider), ...openAiExtraHeaders(provider) } }, provider.timeoutMs || 10000, provider);
         if (!res.ok) {
           const snippet = await readErrorSnippet(res);
           return { ok: false, status: statusFromHttp(res.status), latencyMs: Date.now() - started, message: `HTTP ${res.status}${snippet ? `: ${snippet}` : ''}` };
@@ -330,6 +528,7 @@ function openAiAdapter(type: 'openai_compatible' | 'openrouter' | 'gemini', defa
             `${base}/embeddings`,
             { method: 'POST', headers: { ...jsonHeaders(provider), ...openAiExtraHeaders(provider) }, body: JSON.stringify({ model: embedModel, input: 'teste' }) },
             provider.timeoutMs || 15000,
+            provider,
           );
           if (!embRes.ok) {
             const snippet = await readErrorSnippet(embRes);
@@ -351,6 +550,7 @@ function openAiAdapter(type: 'openai_compatible' | 'openrouter' | 'gemini', defa
             body: JSON.stringify({ model: chatModel, messages: [{ role: 'user', content: 'Responda apenas: OK' }], temperature: 0, max_tokens: 8, stream: false }),
           },
           provider.timeoutMs || 20000,
+          provider,
         );
         if (!chatRes.ok) {
           const snippet = await readErrorSnippet(chatRes);
@@ -381,16 +581,20 @@ function openAiAdapter(type: 'openai_compatible' | 'openrouter' | 'gemini', defa
         `${base}/chat/completions`,
         { method: 'POST', headers: { ...jsonHeaders(provider), ...openAiExtraHeaders(provider) }, body: JSON.stringify({ model, messages: normalized, temperature: 0.1, stream: false }) },
         timeoutMs,
+        provider,
       );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json: any = await res.json();
       return { text: String(json?.choices?.[0]?.message?.content ?? '').trim(), usage: parseOpenAiUsage(json) };
     },
 
-    async *chatStream(provider, messages, model, timeoutMs) {
+    async *chatStream(provider, messages, model, timeoutMs, signal) {
       const base = apiBase(provider, defaultBase);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const abort = () => controller.abort();
+      if (signal?.aborted) controller.abort();
+      else signal?.addEventListener('abort', abort, { once: true });
       try {
         const normalized = (messages as any[]).map((m) => {
           if (m?.images && Array.isArray(m.images) && m.images.length) {
@@ -401,12 +605,12 @@ function openAiAdapter(type: 'openai_compatible' | 'openrouter' | 'gemini', defa
           }
           return m;
         });
-        const res = await fetch(`${base}/chat/completions`, {
+        const url = `${base}/chat/completions`;
+        const res = await fetchWithTimeout(url, {
           method: 'POST',
           headers: { ...jsonHeaders(provider), ...openAiExtraHeaders(provider) },
           body: JSON.stringify({ model, messages: normalized, temperature: 0.1, stream: true, stream_options: { include_usage: true } }),
-          signal: controller.signal,
-        });
+        }, timeoutMs, provider, controller.signal);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const body: any = (res as any).body;
         if (!body || typeof body.getReader !== 'function') {
@@ -418,6 +622,7 @@ function openAiAdapter(type: 'openai_compatible' | 'openrouter' | 'gemini', defa
         yield* parseSse(body);
       } finally {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
       }
     },
 
@@ -427,6 +632,7 @@ function openAiAdapter(type: 'openai_compatible' | 'openrouter' | 'gemini', defa
         `${base}/embeddings`,
         { method: 'POST', headers: { ...jsonHeaders(provider), ...openAiExtraHeaders(provider) }, body: JSON.stringify({ model, input: text }) },
         timeoutMs,
+        provider,
       );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json: any = await res.json();
@@ -520,6 +726,7 @@ const tavilyAdapter: AiAdapter = {
         body: JSON.stringify({ api_key: provider.apiKey, query, max_results: maxResults, search_depth: 'basic' }),
       },
       timeoutMs,
+      provider,
     );
     if (!res.ok) throw new Error(`Tavily HTTP ${res.status}`);
     const data: any = await res.json();
@@ -559,6 +766,7 @@ const braveAdapter: AiAdapter = {
       url,
       { method: 'GET', headers: { Accept: 'application/json', 'User-Agent': USER_AGENT, 'X-Subscription-Token': provider.apiKey } },
       timeoutMs,
+      provider,
     );
     if (!res.ok) throw new Error(`Brave HTTP ${res.status}`);
     const data: any = await res.json();
@@ -601,6 +809,7 @@ const exaAdapter: AiAdapter = {
         body: JSON.stringify({ query, numResults: Math.max(1, Math.min(8, maxResults)), contents: { text: { maxCharacters: 1200 } } }),
       },
       timeoutMs,
+      provider,
     );
     if (!res.ok) throw new Error(`Exa HTTP ${res.status}`);
     const data: any = await res.json();

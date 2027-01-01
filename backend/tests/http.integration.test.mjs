@@ -823,6 +823,31 @@ test('HTTP 06: membership rejeita papel inválido e exclusão rejeita entrada in
   assert.equal(badReason.status, 400);
 });
 
+test('HTTP organizações: ADMIN lista e remove membros sem poder remover o último ADMIN', async () => {
+  const { cookie: orgAdminCookie } = await login(USERB_PHONE);
+  const { cookie: memberCookie } = await login(USERA_PHONE);
+  const add = await req('POST', `/organizations/${seeded.org2.id}/members`, orgAdminCookie, {
+    userId: seeded.userD.id,
+    role: 'USER',
+  });
+  assert.equal(add.status, 201);
+
+  const list = await req('GET', `/organizations/${seeded.org2.id}/members`, orgAdminCookie);
+  assert.equal(list.status, 200);
+  const members = await list.json();
+  assert.deepEqual(new Set(members.map((item) => item.userId)), new Set([seeded.userA.id, seeded.userB.id, seeded.userD.id]));
+
+  const denied = await req('GET', `/organizations/${seeded.org2.id}/members`, memberCookie);
+  assert.equal(denied.status, 403);
+  const lastAdmin = await req('DELETE', `/organizations/${seeded.org2.id}/members/${seeded.userB.id}`, orgAdminCookie);
+  assert.equal(lastAdmin.status, 400);
+  const removed = await req('DELETE', `/organizations/${seeded.org2.id}/members/${seeded.userD.id}`, orgAdminCookie);
+  assert.equal(removed.status, 200);
+  assert.equal((await prisma.membership.findUnique({
+    where: { userId_orgId: { userId: seeded.userD.id, orgId: seeded.org2.id } },
+  })), null);
+});
+
 // ===================== AUTORIZAÇÃO NA EXCLUSÃO (ETAPA 05.5.1) =====================
 
 test('HTTP exclusão 05.5.1: ator não autorizado com subjectRef inválido não altera status, attempts, processingToken nem gera auditoria', async () => {

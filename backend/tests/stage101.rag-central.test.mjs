@@ -5,6 +5,7 @@ import { PrismaClient } from '../node_modules/@prisma/client/index.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createServer } from 'node:http';
 import { RagService } from '../dist/rag/rag.service.js';
 import { expandQueryTerms } from '../dist/rag/query-expansion.js';
 import { LlmService } from '../dist/llm/llm.service.js';
@@ -16,6 +17,7 @@ import { ProposalsService } from '../dist/proposals/proposals.service.js';
 import { AiProvidersService, AiUnavailableError } from '../dist/ai/ai-providers.service.js';
 import { AiController } from '../dist/ai/ai.controller.js';
 import { decryptSecret, encryptSecret, sanitizeError } from '../dist/ai/credential-crypto.js';
+import { AI_ADAPTERS, assertProviderRequestUrl, validateProviderBaseUrl } from '../dist/ai/ai-adapters.js';
 
 const BACKEND = path.resolve('.');
 const AI_KEY = 'a'.repeat(64);
@@ -281,6 +283,75 @@ test('101.9 RAG diagnóstico: embeddings ausentes e modelo divergente são repor
 // =========================================================================
 // PARTE B: CENTRAL DE IA
 // =========================================================================
+
+test('10.2 Provedores: rejeita endpoints privados e mantém Ollama local', async () => {
+  assert.throws(() => validateProviderBaseUrl('http://127.0.0.1:8080/v1', 'openai_compatible'), /HTTPS|local/i);
+  assert.throws(() => validateProviderBaseUrl('https://169.254.169.254/latest', 'openai_compatible'), /privada|reservada/i);
+  assert.throws(() => validateProviderBaseUrl('https://user:pass@api.example.com/v1', 'openai_compatible'), /credenciais/i);
+  assert.equal(validateProviderBaseUrl('http://127.0.0.1:11434', 'ollama').hostname, '127.0.0.1');
+  await assert.rejects(
+    () => assertProviderRequestUrl('https://outro.example.test/v1/chat/completions', {
+      id: 'provider', name: 'Provider', category: 'llm', type: 'openai_compatible',
+      baseUrl: 'https://api.example.test/v1', apiKey: '', timeoutMs: 1000, config: {},
+    }),
+    /sair do endpoint configurado/i,
+  );
+});
+
+test('10.2 Streaming: cancelamento do cliente aborta a chamada ao adaptador do provedor', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+  });
+  const controller = new AbortController();
+  const provider = {
+    id: 'ollama-local', name: 'Ollama local', category: 'llm', type: 'ollama',
+    baseUrl: 'http://127.0.0.1:11434', apiKey: '', timeoutMs: 10000, config: {},
+  };
+  try {
+    const stream = AI_ADAPTERS.ollama.chatStream(provider, [{ role: 'user', content: 'teste' }], 'llama', 10000, controller.signal);
+    const pending = stream.next();
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('10.2 Provedores: fixa Ollama local no transporte e bloqueia redirecionamentos', async () => {
+  const originalTestContext = process.env.NODE_TEST_CONTEXT;
+  delete process.env.NODE_TEST_CONTEXT;
+  let redirect = false;
+  const server = createServer((request, response) => {
+    if (redirect) {
+      response.writeHead(302, { Location: 'http://127.0.0.1:1/steal' });
+      response.end();
+      return;
+    }
+    request.resume();
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ message: { content: 'resposta local' } }));
+  });
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const provider = {
+      id: 'ollama-local', name: 'Ollama local', category: 'llm', type: 'ollama',
+      baseUrl: `http://127.0.0.1:${port}`, apiKey: '', timeoutMs: 2000, config: {},
+    };
+    const result = await AI_ADAPTERS.ollama.chat(provider, [{ role: 'user', content: 'teste' }], 'llama', 2000);
+    assert.equal(result.text, 'resposta local');
+    redirect = true;
+    await assert.rejects(
+      AI_ADAPTERS.ollama.chat(provider, [{ role: 'user', content: 'teste' }], 'llama', 2000),
+      /Redirecionamento de provedor bloqueado/,
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    if (originalTestContext !== undefined) process.env.NODE_TEST_CONTEXT = originalTestContext;
+  }
+});
 
 test('101.10 Central: cadastro de provedor criptografa API Key e não devolve segredo', async () => {
   const audit = new AuditService(prisma);

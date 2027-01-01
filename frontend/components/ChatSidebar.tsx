@@ -9,6 +9,7 @@ type Message = {
   content: string;
   sources?: Source[];
   mode?: string;
+  status?: string;
   proposalId?: string;
   attachments?: { name: string; mimeType: string }[];
 };
@@ -37,6 +38,7 @@ export default function ChatSidebar({
   const [conversationId, setConversationId] = useState<string | undefined>(undefined);
   const [orgs, setOrgs] = useState<OrgOption[]>([]);
   const [orgId, setOrgId] = useState('');
+  const [orgLoadError, setOrgLoadError] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -45,15 +47,25 @@ export default function ChatSidebar({
   useEffect(() => {
     let active = true;
     fetch('/api/organizations', { credentials: 'include' })
-      .then((res) => (res.ok ? res.json() : []))
-      .then((data: any) => {
-        if (!active || !Array.isArray(data)) return;
-        const normalized: OrgOption[] = data.map((entry: any) =>
-          entry?.org ? { id: entry.org.id, name: entry.org.name } : { id: entry.id, name: entry.name },
-        );
-        setOrgs(normalized);
+      .then((res) => {
+        if (!res.ok) throw new Error(`Falha ao carregar organizações (${res.status}).`);
+        return res.json();
       })
-      .catch(() => undefined);
+      .then((data: any) => {
+        if (!Array.isArray(data)) throw new Error('Resposta inválida ao carregar organizações.');
+        if (!active) return;
+        const normalized: OrgOption[] = data.flatMap((entry: any) => {
+          const organization = entry?.org ?? entry;
+          return typeof organization?.id === 'string' && typeof organization?.name === 'string'
+            ? [{ id: organization.id, name: organization.name }]
+            : [];
+        });
+        setOrgs(normalized);
+        setOrgLoadError('');
+      })
+      .catch((err) => {
+        if (active) setOrgLoadError(err instanceof Error ? err.message : 'Falha ao carregar organizações.');
+      });
     return () => {
       active = false;
     };
@@ -148,7 +160,6 @@ export default function ChatSidebar({
     setLoading(true);
     const controller = new AbortController();
     abortRef.current = controller;
-    let streamed = false;
     try {
       const res = await fetch('/api/chat/stream', {
         method: 'POST',
@@ -164,7 +175,8 @@ export default function ChatSidebar({
       });
       const contentType = res.headers.get('content-type') ?? '';
       if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
-        await sendFallback(trimmed, conversationAtSend, orgAtSend, atts);
+        if (res.ok) await sendFallback(trimmed, conversationAtSend, orgAtSend, atts);
+        else updateAssistant(() => ({ role: 'assistant', content: `Falha ao consultar o chat (${res.status}).` }));
         return;
       }
       const reader = res.body.getReader();
@@ -193,9 +205,10 @@ export default function ChatSidebar({
           }
           if (payload.event === 'meta' && payload.conversationId) {
             setConversationId(payload.conversationId);
+          } else if (payload.event === 'status' && typeof payload.message === 'string') {
+            updateAssistant((msg) => ({ ...msg, status: payload.message }));
           } else if (payload.event === 'token' && typeof payload.token === 'string') {
-            streamed = true;
-            updateAssistant((msg) => ({ ...msg, content: msg.content + payload.token }));
+            updateAssistant((msg) => ({ ...msg, status: undefined, content: msg.content + payload.token }));
           } else if (payload.event === 'done') {
             if (payload.conversationId) setConversationId(payload.conversationId);
             updateAssistant((msg) => ({
@@ -203,37 +216,33 @@ export default function ChatSidebar({
               content: payload.reply || msg.content || 'Sem resposta do modelo.',
               sources: payload.sources,
               mode: payload.mode,
+              status: undefined,
               proposalId: payload.proposalId,
             }));
           } else if (payload.event === 'error') {
             eventError = payload.message || 'Falha ao processar a resposta.';
+            updateAssistant((msg) => ({ ...msg, status: undefined, content: msg.content || eventError }));
           }
         }
       }
       if (eventError) {
-        if (!streamed) {
-          await sendFallback(trimmed, conversationAtSend, orgAtSend, atts);
-        } else {
-          updateAssistant((msg) => ({
-            ...msg,
-            content: msg.content || eventError,
-          }));
-        }
-      } else if (!streamed) {
-        updateAssistant((msg) => ({ ...msg, content: msg.content || 'Sem resposta do modelo.' }));
+        updateAssistant((msg) => ({ ...msg, status: undefined, content: msg.content || eventError }));
+      } else {
+        updateAssistant((msg) => ({ ...msg, status: undefined, content: msg.content || 'Sem resposta do modelo.' }));
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') {
         updateAssistant((msg) => ({
           ...msg,
           content: msg.content ? `${msg.content}\n\n[interrompido]` : '[interrompido]',
+          status: undefined,
         }));
       } else {
-        try {
-          await sendFallback(trimmed, conversationAtSend, orgAtSend, atts);
-        } catch {
-          updateAssistant(() => ({ role: 'assistant', content: 'Erro de comunicação com o servidor.' }));
-        }
+        updateAssistant((msg) => ({
+          ...msg,
+          status: undefined,
+          content: msg.content || 'Erro de comunicação com o servidor.',
+        }));
       }
     } finally {
       abortRef.current = null;
@@ -381,6 +390,7 @@ export default function ChatSidebar({
           </div>
         </header>
 
+        {orgLoadError ? <div role="alert" className="chat-sources" style={{ padding: '8px 16px' }}>{orgLoadError}</div> : null}
         {orgs.length > 0 ? (
           <div style={{ padding: '8px 16px' }}>
             <select
@@ -415,14 +425,19 @@ export default function ChatSidebar({
           {messages.map((m, i) => (
             <div key={i} className={`chat-row ${m.role}`}>
               <div className={`chat-bubble ${m.role}`}>
+                {m.role === 'assistant' && m.status ? <div className="chat-sources">{m.status}</div> : null}
                 {m.role === 'assistant' && m.mode && m.mode !== 'base' && m.content ? (
                   <div className="chat-sources" style={{ marginTop: 0, marginBottom: 6 }}>
                     <span>
                       {m.mode === 'web'
                         ? 'Pesquisa na web'
+                        : m.mode === 'hybrid'
+                          ? 'Base interna e fontes externas'
                         : m.mode === 'general'
                           ? 'Resposta geral (sem documento na base)'
-                          : ''}
+                          : m.mode === 'clarify'
+                            ? 'Precisa de mais contexto'
+                            : ''}
                     </span>
                   </div>
                 ) : null}
@@ -446,7 +461,7 @@ export default function ChatSidebar({
                             s.title
                           )}{' '}
                           {s.kind === 'web' ? <span className="chat-source-score">web</span> : null}{' '}
-                          <span className="chat-source-score">{Math.round(s.score * 100)}%</span>
+                          <span className="chat-source-score">relevância da busca: {Math.round(s.score * 100)}%</span>
                         </li>
                       ))}
                     </ul>

@@ -6,6 +6,7 @@ import {
   AI_PROVIDER_TYPES,
   adapterForType,
   adapterSupports,
+  validateProviderBaseUrl,
   type AiAdapter,
   type AiCategory,
   type AiProviderStatus,
@@ -154,14 +155,10 @@ export class AiProvidersService {
       if (required) throw new BadRequestException('Informe o endpoint (base URL) do provedor.');
       return null;
     }
-    let url: URL;
     try {
-      url = new URL(resolved);
-    } catch {
-      throw new BadRequestException('Endpoint (base URL) inválido.');
-    }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      throw new BadRequestException('Endpoint deve usar http ou https.');
+      validateProviderBaseUrl(resolved, type);
+    } catch (err) {
+      throw new BadRequestException(err instanceof Error ? err.message : 'Endpoint (base URL) inválido.');
     }
     return resolved.replace(/\/+$/, '');
   }

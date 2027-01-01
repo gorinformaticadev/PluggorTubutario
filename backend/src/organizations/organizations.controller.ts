@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Req, UseGuards } from '@nestjs/common';
 import { OrganizationsService } from './organizations.service';
 import { AuthGuard, RolesGuard, Roles } from '../auth/auth.guard';
 import type { RequestLike } from '../auth/auth.types';
@@ -27,10 +27,20 @@ export class OrganizationsController {
   @Post(':id/members')
   addMember(
     @Param('id') id: string,
-    @Body() body: { userId: string; role?: string },
+    @Body() body: { userId: string; role?: 'ADMIN' | 'USER' },
     @Req() req: RequestLike,
   ) {
-    return this.orgs.addMembership(req.user!.id, body.userId, id, (body.role as any) ?? 'USER');
+    return this.orgs.addMembership(req.user!.id, body.userId, id, body.role ?? 'USER');
+  }
+
+  @Get(':id/members')
+  listMembers(@Param('id') id: string, @Req() req: RequestLike) {
+    return this.orgs.listMembers(req.user!.id, id);
+  }
+
+  @Delete(':id/members/:userId')
+  removeMember(@Param('id') id: string, @Param('userId') userId: string, @Req() req: RequestLike) {
+    return this.orgs.removeOrganizationMember(req.user!.id, userId, id);
   }
 
   @Get(':id')

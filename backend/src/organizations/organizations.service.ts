@@ -33,7 +33,7 @@ export class OrganizationsService {
   }
 
   async listOrganizations() {
-    return this.prisma.organization.findMany({ orderBy: { createdAt: 'asc' } });
+    return this.prisma.organization.findMany({ where: { status: 'active' }, orderBy: { createdAt: 'asc' } });
   }
 
   async getOrganization(actorUserId: string, orgId: string) {
@@ -42,7 +42,7 @@ export class OrganizationsService {
       await this.assertMembership(actorUserId, orgId, 'USER');
     }
     const org = await this.prisma.organization.findUnique({ where: { id: orgId } });
-    if (!org) throw new NotFoundException('Organização não encontrada.');
+    if (!org || org.status !== 'active') throw new NotFoundException('Organização não encontrada.');
     return org;
   }
 
@@ -73,13 +73,62 @@ export class OrganizationsService {
     await this.prisma.membership.deleteMany({ where: { userId, orgId } });
   }
 
+  async listMembers(actorUserId: string, orgId: string) {
+    const actorRole = await this.getUserRole(actorUserId);
+    if (!this.isGlobalAdmin(actorRole)) await this.assertMembership(actorUserId, orgId, 'ADMIN');
+    await this.getOrganization(actorUserId, orgId);
+    return this.prisma.membership.findMany({
+      where: { orgId, active: true, user: { active: true } },
+      orderBy: [{ role: 'asc' }, { createdAt: 'asc' }],
+      select: {
+        id: true,
+        userId: true,
+        orgId: true,
+        role: true,
+        createdAt: true,
+        user: { select: { id: true, phone: true } },
+      },
+    });
+  }
+
+  async removeOrganizationMember(actorUserId: string, targetUserId: string, orgId: string) {
+    const actorRole = await this.getUserRole(actorUserId);
+    const globalAdmin = this.isGlobalAdmin(actorRole);
+    if (!globalAdmin) await this.assertMembership(actorUserId, orgId, 'ADMIN');
+    await this.getOrganization(actorUserId, orgId);
+    const membership = await this.getMembership(targetUserId, orgId);
+    if (!membership) throw new NotFoundException('Vínculo com a organização não encontrado.');
+    if (membership.active && membership.role === 'ADMIN') {
+      const activeAdmins = await this.prisma.membership.count({
+        where: { orgId, active: true, role: 'ADMIN' },
+      });
+      if (activeAdmins <= 1) {
+        throw new BadRequestException('A organização precisa manter pelo menos um administrador ativo.');
+      }
+    }
+    await this.prisma.membership.delete({ where: { userId_orgId: { userId: targetUserId, orgId } } });
+    await this.audit.log({
+      orgId,
+      action: 'membership.remove',
+      resourceType: 'Membership',
+      resourceId: membership.id,
+      actorUserId,
+      actorType: globalAdmin ? 'admin' : 'user',
+      metadata: { targetUserId },
+    });
+    return { removed: true };
+  }
+
   async getMembership(userId: string, orgId: string, client: any = this.prisma) {
     return client.membership.findUnique({ where: { userId_orgId: { userId, orgId } } });
   }
 
   async assertMembership(userId: string, orgId: string, minRole?: OrgRole, client: any = this.prisma) {
-    const m = await this.getMembership(userId, orgId, client);
-    if (!m || !m.active) {
+    const m = await client.membership.findUnique({
+      where: { userId_orgId: { userId, orgId } },
+      include: { org: { select: { status: true } } },
+    });
+    if (!m || !m.active || m.org?.status !== 'active') {
       throw new ForbiddenException('Acesso à organização negado.');
     }
     if (minRole && !this.roleAtLeast(m.role, minRole)) {
@@ -94,6 +143,9 @@ export class OrganizationsService {
   }
 
   async listUserOrgs(userId: string) {
-    return this.prisma.membership.findMany({ where: { userId, active: true }, include: { org: true } });
+    return this.prisma.membership.findMany({
+      where: { userId, active: true, org: { status: 'active' } },
+      include: { org: true },
+    });
   }
 }

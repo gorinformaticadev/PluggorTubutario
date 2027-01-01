@@ -44,6 +44,15 @@ Fluxo RAG: documentos e links (com proteção SSRF) passam pelo Privacy Guard, s
 - Logs de consumo, erros e auditoria não guardam chaves; mensagens de erro passam por sanitização antes de serem salvas.
 - Sem configuração na central, o sistema continua usando os provedores das variáveis de ambiente (`LLM_PROVIDER`, `OLLAMA_*`, `WEB_SEARCH_*`). Ao configurar uma ferramenta na central, ela passa a valer imediatamente no chat, inclusive em fallback e limite de consumo.
 - Provedores desativados não recebem chamadas; o orquestrador usa o provedor alternativo/fallback configurado.
+- Endpoints de provedores externos exigem HTTPS; HTTP e loopback são aceitos somente para Ollama local. URLs com credenciais, query ou fragmento são rejeitadas. Antes de conectar, todos os endereços DNS são verificados e a conexão usa um endereço público fixado; redirecionamentos são bloqueados. Configure apenas endpoints confiáveis.
+- Fechar/cancelar o streaming propaga o cancelamento até a requisição ativa do modelo; o fallback não reinicia a chamada cancelada.
+
+## Decisão do chat e lacunas de conhecimento
+
+- O roteador classifica conversa social, pergunta geral, assunto tributário, operação/produto e pesquisa atual. Mensagens sociais respondem diretamente sem RAG ou busca web; perguntas que pedem código fiscal sem descrever produto/operação e mensagens vazias pedem esclarecimento.
+- Assuntos tributários tentam comparar evidência da base interna e da web quando ambas estão disponíveis. Pesquisas de legislação vigente/atual priorizam fontes externas e comparam com a base quando o assunto é tributário; nenhuma fonte disponível continua permitindo resposta geral prudente.
+- A resposta híbrida diferencia citações internas (`[1]`) e externas (`[W1]`) e registra separadamente as fontes e o modo no chat. Scores são rótulos de relevância da recuperação, não probabilidades de correção.
+- Lacunas só geram proposta após três ocorrências da mesma pergunta normalizada no mesmo escopo e cooldown de 30 dias. A pergunta é armazenada como HMAC, não em texto claro na tabela de sinais; sinais antigos são removidos após 90 dias. A proposta resultante continua sujeita a revisão humana e não é publicada automaticamente. Se `AI_CREDENTIALS_KEY` não estiver disponível, essa detecção fica desativada e é registrada no log.
 | `LLM_MAX_CONCURRENCY` | `2` (mín. 1) | semáforo LLM |
 | `LLM_MAX_QUEUE` | `10` (mín. 0) | fila do semáforo LLM |
 | `LLM_TIMEOUT_MS` | `60000` generate / `240000` chat | timeout do modelo |
@@ -96,6 +105,7 @@ Valores inteiros malformados de LLM caem no padrão com aviso de log e nunca sã
 - Sessão por cookie `HttpOnly`/`SameSite=Lax`/`Secure` em HTTPS; bcrypt custo 12; bloqueio após 5 falhas, limite de 20 logins/IP/5 min; troca obrigatória de senha; aceite obrigatório dos termos.
 - Verificação de origem em métodos de alteração; cabeçalhos de segurança; `Cache-Control: no-store` em `/api/auth` e `/api/admin`.
 - Autorização no backend em todos os endpoints; isolamento por `userId`/`organizationId`; ADMIN de organização não acessa memória pessoal de terceiros.
+- Listagens só incluem organizações ativas. ADMIN de organização pode listar e remover memberships do próprio escopo; o backend impede remover o último ADMIN ativo e registra a remoção na auditoria.
 - Privacy Guard mascara CPF, CNPJ, e-mail, telefone, cartão e RG em documentos e nas mensagens/respostas do chat antes de enviar ao modelo e persistir. O histórico carregado do banco também é mascarado em memória antes do RAG/modelo, preservando papel e ordem.
 - **Histórico antigo e retenção:** mensagens gravadas antes do Privacy Guard podem conter dados pessoais em claro no banco. Elas são mascaradas na leitura (contexto do modelo e endpoints `GET /chat/conversations` e `GET /chat/conversations/:id`) e **não são apagadas automaticamente do banco**; a eliminação depende de solicitação de exclusão. Falha ao persistir mensagens é registrada em log sem conteúdo sensível e a resposta retorna `persisted: false`.
 - Prompt do RAG restringe a resposta aos trechos, cita fontes e instrui a tratar os trechos como dados (defesa em profundidade contra prompt injection). Testes verificam a estrutura do prompt; a resistência do modelo não é garantida por si só.
